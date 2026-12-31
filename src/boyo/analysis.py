@@ -10,7 +10,7 @@ from .fs import checked
 from .imaging import FEATURE_VERSION, extract, thumbnail_path
 from .tasks import Control, worker_count
 from .vision import MATCH_VERSION, descriptor_path
-from .grouping import GROUPING_VERSION, merge_review_groups
+from .grouping import GROUPING_VERSION, carry_review_splits, group_members, merge_review_groups
 from .screening import is_secondary, SECONDARY, SECONDARY_STRENGTH
 
 
@@ -47,6 +47,7 @@ def analyze(store, runtime, root, album, settings, progress, control):
     assets = [a for a in store.assets(album) if a["role"] in {"ordinary_jpeg", "selected_jpeg", "finished", "extra_image"}]
     secondary = is_secondary(settings)
     review_stamps = store.review_stamps(album) if secondary else {}
+    excluded = {a['id'] for a in assets if a['decision']=='delete' and not a['protected']}
     if secondary:
         assets = [a for a in assets if a['protected'] or a['role'] != 'ordinary_jpeg'
                   or a['decision'] in {'pending','keep'}]
@@ -147,11 +148,16 @@ def analyze(store, runtime, root, album, settings, progress, control):
         "screening_mode": SECONDARY if secondary else 'normal', "review_stamps":review_stamps,
         "assets": [[a[k] for k in ("id", "path", "role", "logical_key", "size", "mtime_ns", "protected", "decision")] for a in assets]}, sort_keys=True).encode()).hexdigest()
     prior = store.one("SELECT * FROM analysis_runs WHERE album=?", (album,))
+    prior_groups = None
     if not control.checkpoint(): return cancelled()
     if not failures and not jobs and prior and prior["signature"] == run_signature:
-        progress(total, total, "照片与设置未变化，复用相似分组")
-        return {**json.loads(prior["summary"]), "quality_candidates":quality['candidates'], "quality":quality,
-                "cached": cached, "reused_groups": True}
+        if excluded: prior_groups = store.groups(album)
+        split_needs_review = any(group.get('review_parts') and excluded.intersection(group_members(group))
+                                 for group in prior_groups or [])
+        if not split_needs_review:
+            progress(total, total, "照片与设置未变化，复用相似分组")
+            return {**json.loads(prior["summary"]), "quality_candidates":quality['candidates'], "quality":quality,
+                    "cached": cached, "reused_groups": True}
     # Collapse selected copies by logical photo; edited/extra outputs are not delete candidates.
     representatives = {}
     for a in sorted(assets, key=lambda a: a["role"] != "ordinary_jpeg"):
@@ -188,8 +194,9 @@ def analyze(store, runtime, root, album, settings, progress, control):
         g["strength"] = strength
         g["backend"] = FEATURE_VERSION
     groups=merge_review_groups(candidates,neighbors,groups,scores,album,review_neighbors=review_neighbors)
+    if prior_groups is None: prior_groups = store.groups(album)
+    groups=carry_review_splits(groups, prior_groups, excluded, review_neighbors)
     if secondary:
-        from .grouping import group_members
         for group in groups:
             group['screening_mode'] = SECONDARY
             group['review_stamps'] = {str(aid):review_stamps[str(aid)] for aid in group_members(group)}

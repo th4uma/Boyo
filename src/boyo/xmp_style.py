@@ -1,6 +1,5 @@
 """Reuse Adobe global settings on disposable RAW copies; originals stay read-only."""
 import copy
-import hashlib
 import json
 import shutil
 import xml.etree.ElementTree as ET

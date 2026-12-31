@@ -14,11 +14,11 @@ class LearningPanel(QWidget):
         self.base_reason='';self.reason=QLabel();self.reason.setWordWrap(True);self.reason.setObjectName('learningReason');layout.addWidget(self.reason)
         self.details=QTextEdit();self.details.setReadOnly(True);layout.addWidget(self.details,1)
         bottom=QHBoxLayout();self.last_result=QLabel();self.last_result.setObjectName('subtle');bottom.addWidget(self.last_result,1)
-        self.verify=QPushButton('立即验证（可选）');self.verify.setToolTip('平时自动运行；此按钮不会放宽验证条件。');self.verify.clicked.connect(owner.train_preferences);bottom.addWidget(self.verify);layout.addLayout(bottom)
+        self.verify=QPushButton('立即验证');self.verify.clicked.connect(owner.train_preferences);bottom.addWidget(self.verify);layout.addLayout(bottom)
 
     def bind(self,report,activity):
         for label,(title,value,unit) in zip(self.metrics,(('主动留删',report['manual'],'张'),('反馈拍摄组',report['albums'],'组'),('上次同构图比较',report['pairs'],'对'))):
-            label.setText(f'<span style="font-size:12px;color:#979eb8">{title}</span><br><span style="font-size:23px">{value}</span> {unit}')
+            label.setText(f'<span style="font-size:12px;color:#A9B0AA">{title}</span><br><span style="font-size:23px">{value}</span> {unit}')
         self.base_reason=report['reason'];self.details.setPlainText(report['details']);self.last_result.setText('最近验证：'+report['updated']);self.set_activity(activity)
 
     def set_activity(self,activity):

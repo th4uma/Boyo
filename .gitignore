@@ -5,6 +5,16 @@ __pycache__/
 venv/
 build/
 dist/
+*.exe
+*.dll
+*.pyd
+*.pkg
+*.pyz
+*.7z
+*.tar.gz
+*.patch
+*.orig
+*.rej
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
@@ -19,6 +29,9 @@ desktop.ini
 
 # Runtime folders belong beside the repository, never in it
 /local/
+/app/
+/.codex/
+/scratch/
 /environment/
 /python/
 /data/

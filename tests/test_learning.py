@@ -41,7 +41,7 @@ class LearningTests(unittest.TestCase):
             report=learning_report(self.store,self.runtime)
         self.assertEqual((report['manual'],report['keep'],report['delete'],report['adopted'],report['albums']),(2,1,1,1,1))
         self.assertEqual(report['pairs'],132);self.assertIn('至少需要 2',report['reason']);self.assertFalse(report['enabled'])
-        self.assertIn('暂无可靠的提升数字',report['details']);self.assertNotIn('验证一致率',report['details'])
+        self.assertIn('暂无可用的验证分数',report['details']);self.assertNotIn('验证一致率',report['details'])
         self.assertEqual(self.store.learning_state(),state)
 
     def test_report_checks_deployed_model_and_only_shows_real_validation_scores(self):

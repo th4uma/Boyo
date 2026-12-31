@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 from collections import OrderedDict
+from shiboken6 import isValid
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QColor,QImage, QImageReader, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QObject, QRect, QRunnable, QSize, Qt, QThreadPool, Signal, Slot, QLineF
+from PySide6.QtGui import QColor, QIcon, QImage, QImageIOHandler, QImageReader, QKeySequence, QPixmap, QShortcut, QPen
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView,
     QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout,QSizePolicy,
@@ -16,7 +17,7 @@ from .thumbnail_geometry import card_geometry
 
 
 STATE_NAMES = {"pending": "未决定", "keep": "保留", "delete": "待删"}
-STATE_COLORS = {'pending':'#a6aec7','keep':'#9ed0ac','delete':'#e5a1a1'}
+STATE_COLORS = {'pending':'#A9B0AA','keep':'#9ed0ac','delete':'#e5a1a1'}
 
 
 class ImageCache:
@@ -25,25 +26,32 @@ class ImageCache:
         self.max_bytes = max_bytes
         self.items = OrderedDict(); self.bytes = 0
 
-    def get(self, key):
+    def get(self, key, touch=True):
         entry = self.items.get(key)
         if entry is not None:
-            self.items.move_to_end(key)
+            if touch:self.items.move_to_end(key)
             return entry[0]
 
-    def put(self, key, image):
-        size = image.width() * image.height() * 4
+    def put(self, key, image, protect=()):
+        size = image.sizeInBytes() if isinstance(image, QImage) else image.width() * image.height() * 4
         if key in self.items:
             self.bytes -= self.items.pop(key)[1]
         if size > self.max_bytes:
             return
         while self.items and self.bytes + size > self.max_bytes:
-            self.bytes -= self.items.popitem(last=False)[1][1]
+            victim=next((item for item in self.items if item not in protect),None)
+            if victim is None:return
+            self.bytes-=self.items.pop(victim)[1]
         self.items[key] = (image, size); self.bytes += size
 
 
 THUMBNAILS = ImageCache(32 * 1024 * 1024)
-PREVIEWS = ImageCache(64 * 1024 * 1024)
+PREVIEWS = ImageCache(96 * 1024 * 1024)
+ORIGINALS = ImageCache(256 * 1024 * 1024)
+
+
+def preview_cache(limit):
+    return PREVIEWS if limit else ORIGINALS
 
 
 def display_pixmap(path, limit=QSize(2400, 2400)):
@@ -67,6 +75,8 @@ def read_image(path, limit):
         reader = QImageReader(str(path))
         reader.setAutoTransform(True)
         size = reader.size()
+        if limit and reader.transformation() & QImageIOHandler.Transformation.TransformationRotate90:
+            limit = limit.transposed()
         if limit and size.isValid() and (size.width() > limit.width() or size.height() > limit.height()):
             reader.setScaledSize(size.scaled(limit, Qt.AspectRatioMode.KeepAspectRatio))
         image = reader.read()
@@ -82,7 +92,7 @@ def read_image(path, limit):
 
 
 class DecodeSignals(QObject):
-    done = Signal(object, QImage, str)
+    done = Signal(object, QImage, str, bool)
 
 
 class DecodeJob(QRunnable):
@@ -90,56 +100,125 @@ class DecodeJob(QRunnable):
         super().__init__(); self.request, self.signals = request, signals
 
     def run(self):
-        token, path, limit, key = self.request
+        _, path, limit, key, root = self.request
+        cacheable = False
         try:
-            result, error = read_image(path, limit), ""
+            if root is not None:
+                path = checked(root, path.relative_to(root).as_posix(), True)
+            before = path.stat()
+            result = read_image(path, limit)
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise ValueError('照片在读取时发生变化')
+            cacheable = (before.st_size, before.st_mtime_ns) == key[1:3]
+            error = ""
         except Exception as exc:
             result, error = QImage(), str(exc)
-        self.signals.done.emit(self.request, result, error)
+        self.signals.done.emit(self.request, result, error, cacheable)
 
 
 class PreviewQueue(QObject):
-    """One decode at a time, at most one pending (latest) request, no prefetch."""
+    """Keep the latest request per viewer and reserve decode capacity for navigation."""
     ready = Signal(int, QImage, str)
 
     def __init__(self):
         super().__init__(QApplication.instance())
-        self.pool = QThreadPool(self); self.pool.setMaxThreadCount(1)
+        self.pool = QThreadPool(self); self.pool.setMaxThreadCount(3)
         self.signals = DecodeSignals(self); self.signals.done.connect(self.finished)
-        self.active = None; self.pending = None; self.serial = 0
+        self.running = {}; self.pending = OrderedDict(); self.owners = {}; self.serial = 0
+        self.warming = None; self.neighbors = []; self.cancelled = set(); self.warm_obsolete = False
+        self.warm_owner = None
+        self.current = None
+
+    @property
+    def active(self):
+        return next(iter(self.running.values()), None)
 
     def token(self):
         self.serial += 1; return self.serial
 
-    def request(self, token, path, limit):
-        try:
+    @staticmethod
+    def make_request(token, path, limit, root=None, stamp=None):
+        path = Path(path) if root is None else root / path
+        if stamp is None:
             stat = path.stat()
-            key = (str(path), stat.st_size, stat.st_mtime_ns, limit.width(), limit.height()) if limit else None
-            image = PREVIEWS.get(key) if key is not None else None
+            stamp = (stat.st_size, stat.st_mtime_ns)
+        size = (limit.width(), limit.height()) if limit else (None, None)
+        return token, path, limit, (str(path), *stamp, *size), root
+
+    def request(self, token, path, limit, *, root=None, stamp=None, owner=None):
+        try:
+            request = self.make_request(token, path, limit, root, stamp)
+            self.current=request[3]
+            image = preview_cache(limit).get(request[3])
             if image is not None:
-                self.pending = None
+                self.pending.pop(owner, None)
                 self.ready.emit(token, image, ""); return
         except Exception as exc:
             self.ready.emit(token, QImage(), str(exc)); return
-        self.pending = (token, path, limit, key)
+        self.pending[owner] = request
+        self.pending.move_to_end(owner, last=False)
+        self.start_latest()
+
+    def prefetch(self, paths=(), limit=None, *, root=None, owner=None):
+        self.neighbors = [(who, request) for who, request in self.neighbors if who is not owner]
+        if self.warming is not None and self.warm_owner is owner:self.warm_obsolete = True
+        for entry in paths[:2]:
+            path, stamp = (entry, None) if root is None else entry
+            try:
+                request = self.make_request(None, path, limit, root, stamp)
+                if self.warming is not None and self.warming[3] == request[3]:
+                    self.warm_obsolete = False
+                else:
+                    self.neighbors.append((owner, request))
+            except OSError:
+                continue
         self.start_latest()
 
     def start_latest(self):
-        if self.active is None and self.pending is not None:
-            self.active, self.pending = self.pending, None
-            self.pool.start(DecodeJob(self.active, self.signals))
+        for owner, request in list(self.pending.items()):
+            if len(self.running) >= 2:break
+            key = request[3]
+            if self.warming is not None and self.warming[3] == key:continue
+            if any(job[3] == key for job in self.running.values()):continue
+            del self.pending[owner]
+            self.running[request[0]] = request; self.owners[request[0]] = owner
+            self.pool.start(DecodeJob(request, self.signals), 1)
+        if not self.pending and not self.running and self.warming is None:
+            while self.neighbors:
+                owner, request = self.neighbors.pop(0)
+                if preview_cache(request[2]).get(request[3],touch=False) is None:
+                    self.warming = request; self.warm_owner = owner
+                    self.warm_obsolete = False
+                    self.pool.start(DecodeJob(request, self.signals))
+                    break
 
-    @Slot(object, QImage, str)
-    def finished(self, request, image, error):
-        self.active = None
-        token, path, limit, key = request
-        if not image.isNull() and key is not None: PREVIEWS.put(key, image)
-        self.ready.emit(token, image, error)
+    @Slot(object, QImage, str, bool)
+    def finished(self, request, image, error, cacheable):
+        token, _, limit, key, _ = request
+        stale = self.warm_obsolete if token is None else token in self.cancelled
+        if token is None:
+            self.warming = None; self.warm_owner = None
+        else:
+            self.running.pop(token, None)
+            self.cancelled.discard(token)
+        owner = self.owners.pop(token, None)
+        pending = [(who, job) for who, job in self.pending.items() if job[3] == key]
+        reused = bool(pending)
+        if cacheable and (limit or not stale or reused):preview_cache(limit).put(key,image,protect=(self.current,) if token is None and not reused else ())
+        for who, job in pending:
+            del self.pending[who]
+        if token is not None and not any(who is owner for who, _ in pending):
+            self.ready.emit(token, image, error)
+        for _, job in pending:
+            self.ready.emit(job[0], image, error)
         self.start_latest()
 
     def cancel(self, token):
-        if self.pending is not None and self.pending[0] == token:
-            self.pending = None
+        for owner, request in list(self.pending.items()):
+            if request[0] == token:del self.pending[owner]
+        if token in self.running:
+            self.cancelled.add(token)
 
 
 def preview_queue():
@@ -155,14 +234,14 @@ def asset_thumbnail(runtime, root, asset, limit=QSize(320, 220), allow_source=Tr
     pix = THUMBNAILS.get(key)
     if pix is not None:
         return pix
+    if not allow_source:return QPixmap()
     if cached.exists():
         pix = QPixmap(str(cached))
     else:
-        if not allow_source: return QPixmap()
         try:
             # No feature extraction or AI calls: only the currently displayed page.
             pix = display_pixmap(checked(root, asset["path"], True), limit)
-        except Exception:
+        except (OSError, ValueError):
             return QPixmap()
     if not pix.isNull(): THUMBNAILS.put(key, pix)
     return pix
@@ -200,25 +279,16 @@ class PhotoCard(QFrame):
         layout = QVBoxLayout(self); layout.setContentsMargins(10, 10, 10, 10); layout.setSpacing(7)
         self.image_button = ThumbnailButton()
         self.image_button.setFixedHeight(205)
-        pix = asset_thumbnail(runtime, root, asset, allow_source=False)
-        self.thumb_request=(runtime,root,dict(asset))
-        self.thumb_owner=None
-        self.thumb_ready=not pix.isNull()
-        if pix.isNull():
-            self.image_button.setText("预览加载中")
-        else:
-            from PySide6.QtGui import QIcon
-            self.image_button.setIcon(QIcon(pix)); self.image_button.setIconSize(QSize(290, 195))
-        self.image_button.setToolTip("双击看大图；左右键切图，K 保留 / D 待删 / U 撤销")
+        self.thumb_request=None;self.thumb_owner=None;self.thumb_ready=False
+        self.image_button.setToolTip('双击查看大图')
         self.image_button.clicked.connect(lambda: self.selectionRequested.emit(self.asset_id))
         self.image_button.doubleClicked.connect(lambda:self.previewRequested.emit(self.asset_id))
         layout.addWidget(self.image_button)
-        self.name_label = QLabel(Path(asset["path"]).name)
-        self.filename=Path(asset['path']).name
+        self.name_label = QLabel()
         self.name_label.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
-        self.name_label.setToolTip(asset["path"]);self.name_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.name_label.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.name_label)
-        self.hint_label = QLabel(suggestion);self.hint_label.setWordWrap(True);self.hint_label.setObjectName('muted');self.hint_label.setToolTip(suggestion)
+        self.hint_label = QLabel();self.hint_label.setWordWrap(True);self.hint_label.setObjectName('muted')
         self.hint_label.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred);layout.addWidget(self.hint_label)
         self.state_label = QLabel();self.state_label.setWordWrap(True);self.state_label.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred);layout.addWidget(self.state_label)
         bar = QHBoxLayout()
@@ -229,20 +299,13 @@ class PhotoCard(QFrame):
             btn.setProperty('photoDecision',value)
             btn.clicked.connect(lambda checked=False, decision=value: self.decisionRequested.emit(self.asset_id, decision))
             bar.addWidget(btn)
-        if asset["protected"]:
-            self.delete_button.setToolTip("受保护照片不能加入待删")
         layout.addLayout(bar)
-        self.update_state(asset)
+        self.bind(asset,runtime,root,suggestion)
 
     def showEvent(self,event):
         super().showEvent(event)
         if self.thumb_ready:return
-        from .thumbnail_loader import thumbnail_loader
-        loader=thumbnail_loader()
-        if self.thumb_owner is None:
-            self.thumb_owner=loader.new_owner();owner=self.thumb_owner
-            self.destroyed.connect(lambda:loader.cancel(owner))
-        loader.request(*self.thumb_request,self.thumb_owner,self.set_thumbnail)
+        self.request_thumbnail()
 
     def hideEvent(self,event):
         if self.thumb_owner is not None:
@@ -251,16 +314,41 @@ class PhotoCard(QFrame):
         super().hideEvent(event)
 
     def set_thumbnail(self,pix):
-        from PySide6.QtGui import QIcon
         self.image_button.setText('');self.image_button.setIcon(QIcon(pix));self.update_image_geometry()
         self.thumb_ready=True
+
+    def bind(self,asset,runtime,root,suggestion):
+        from .thumbnail_loader import thumbnail_loader
+        loader=thumbnail_loader()
+        current=self.thumb_request
+        same=current is not None and current[0].home==runtime.home and current[1]==root and all(current[2][key]==asset[key] for key in ('id','path','size','mtime_ns'))
+        self.filename=Path(asset['path']).name;self.name_label.setToolTip(asset['path'])
+        self.suggestion_text=suggestion;self.hint_label.setToolTip(suggestion)
+        if not getattr(self,'compact',False):self.hint_label.setText(suggestion)
+        if same:self.update_state(asset);self.update_image_geometry();return
+        if self.thumb_owner is not None:loader.cancel(self.thumb_owner)
+        self.asset_id=asset['id'];self.thumb_request=(runtime,root,dict(asset))
+        pix=asset_thumbnail(runtime,root,asset,allow_source=False);self.thumb_ready=not pix.isNull()
+        self.image_button.setIcon(QIcon(pix));self.image_button.setText('' if self.thumb_ready else '预览加载中')
+        self.update_state(asset);self.update_image_geometry()
+        if self.isVisible() and not self.thumb_ready:self.request_thumbnail()
+
+    def request_thumbnail(self):
+        from .thumbnail_loader import thumbnail_loader
+        loader=thumbnail_loader()
+        if self.thumb_owner is None:
+            self.thumb_owner=loader.new_owner();owner=self.thumb_owner
+            self.destroyed.connect(lambda:loader.cancel(owner))
+        loader.request(*self.thumb_request,self.thumb_owner,self.set_thumbnail)
 
     def set_card_width(self,width):
         if getattr(self,'compact',False):
             width,height,image_height=card_geometry(width)
-            self.setFixedSize(width,height);self.image_button.setFixedHeight(image_height)
-            self.name_label.setFixedHeight(20);self.state_label.setFixedHeight(20);self.hint_label.setFixedHeight(18)
-            self.layout().activate();self.update_image_geometry();return height
+            if self.size()!=QSize(width,height):
+                self.setFixedSize(width,height);self.image_button.setFixedHeight(image_height)
+                self.name_label.setFixedHeight(20);self.state_label.setFixedHeight(20);self.hint_label.setFixedHeight(18)
+                self.layout().activate()
+            self.update_image_geometry();return height
         height=max(145,min(230,round((width-20)*.64)))
         if self.image_button.height()!=height:self.image_button.setFixedHeight(height)
         line=self.fontMetrics().lineSpacing()
@@ -284,7 +372,7 @@ class PhotoCard(QFrame):
 
     def update_image_geometry(self):
         inset=0 if getattr(self,'compact',False) else 1
-        self.image_button.setIconSize(QSize(max(32,self.image_button.width()-16*inset),max(32,self.image_button.height()-12*inset)))
+        self.image_button.setIconSize(QSize(max(32,self.image_button.width()-max(4,16*inset)),max(32,self.image_button.height()-max(4,12*inset))))
         if hasattr(self,'filename'):
             self.name_label.setText(self.name_label.fontMetrics().elidedText(self.filename,Qt.TextElideMode.ElideRight,max(1,self.name_label.width())))
         if getattr(self,'compact',False):self.hint_label.setText(self.hint_label.fontMetrics().elidedText(self.suggestion_text,Qt.TextElideMode.ElideRight,max(1,self.hint_label.width())))
@@ -295,15 +383,17 @@ class PhotoCard(QFrame):
 
     def update_state(self, asset):
         self.asset_snapshot=dict(asset)
-        self.state_label.setText("当前：" + STATE_NAMES[asset["decision"]] + (" · 精选/关联保护" if asset["protected"] else ""))
+        self.state_label.setText(STATE_NAMES[asset["decision"]] + ("　精选保护" if asset["protected"] else ""))
         if getattr(self,'compact',False):
             self.state_label.setText('已保护' if asset['protected'] else STATE_NAMES[asset['decision']])
             if self.property('decision')!=asset['decision']:
-                self.setProperty('decision',asset['decision']);self.style().unpolish(self);self.style().polish(self)
+                self.setProperty('decision',asset['decision'])
         color = STATE_COLORS[asset['decision']]
-        self.state_label.setStyleSheet(f"color:{color};font-weight:600;")
+        style=f"color:{color};font-weight:600;"
+        if self.state_label.styleSheet()!=style:self.state_label.setStyleSheet(style)
         ordinary = self.editable and asset["role"] == "ordinary_jpeg" and asset["present"]
         self.keep_button.setEnabled(ordinary)
+        self.delete_button.setToolTip('受保护照片不能加入待删' if asset['protected'] else '')
         self.delete_button.setEnabled(ordinary and not asset["protected"])
         self.pending_button.setEnabled(ordinary and not asset["protected"])
 
@@ -314,15 +404,41 @@ class ImageView(QGraphicsView):
         self.scene = QGraphicsScene(self); self.setScene(self.scene)
         self.item = QGraphicsPixmapItem(); self.scene.addItem(self.item)
         self.item.setShapeMode(QGraphicsPixmapItem.ShapeMode.BoundingRectShape)
+        self.item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setBackgroundBrush(Qt.GlobalColor.black)
         self.fitted = True
+        self.guides = False
+
+    def set_guides(self, enabled):
+        self.guides = enabled
+        self.viewport().update()
+
+    def drawForeground(self, painter, rect):
+        super().drawForeground(painter, rect)
+        if not self.guides:return
+        bounds=self.item.boundingRect()
+        pen=QPen(QColor(255,255,255,160));pen.setCosmetic(True)
+        painter.save();painter.setClipRect(bounds);painter.setPen(pen)
+        for fraction in (.25,.5,.75):
+            x=bounds.left()+bounds.width()*fraction;y=bounds.top()+bounds.height()*fraction
+            painter.drawLine(QLineF(x,bounds.top(),x,bounds.bottom()))
+            painter.drawLine(QLineF(bounds.left(),y,bounds.right(),y))
+        painter.restore()
 
     def set_pixmap(self, pixmap):
-        self.item.setPixmap(pixmap); self.scene.setSceneRect(self.item.boundingRect()); self.fit_image()
+        self.item.setPixmap(pixmap)
+        self.scene.setSceneRect(self.item.boundingRect())
+        self.fit_image()
+
+    def actual_size(self):
+        ratio = self.viewport().devicePixelRatioF()
+        self.resetTransform(); self.scale(1 / ratio, 1 / ratio)
+        self.centerOn(self.item.boundingRect().center())
+        self.fitted = False
 
     def fit_image(self):
         self.resetTransform(); self.fitInView(self.item, Qt.AspectRatioMode.KeepAspectRatio); self.fitted = True
@@ -338,7 +454,9 @@ class ImageView(QGraphicsView):
             self.fitInView(self.item, Qt.AspectRatioMode.KeepAspectRatio)
 
     def wheelEvent(self, event):
-        self.zoom(1.2 if event.angleDelta().y() > 0 else 1 / 1.2)
+        delta = event.angleDelta().y()
+        if delta and not self.item.pixmap().isNull():
+            self.zoom(1.2 if delta > 0 else 1 / 1.2)
         event.accept()
 
 
@@ -347,29 +465,41 @@ class PhotoPreviewDialog(QDialog):
 
     def __init__(self, store, runtime, root, asset_ids, current_id, context="manual", editable_ids=None, parent=None):
         super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.store, self.runtime, self.root, self.context = store, runtime, root, context
         self.asset_ids = list(dict.fromkeys(asset_ids))
-        self.album=self.store.asset(current_id)['album']
+        self.album=(self.indexed_assets().get(current_id) or self.store.asset(current_id))['album']
         if current_id not in self.asset_ids:
             self.asset_ids.append(current_id)
         self.index = self.asset_ids.index(current_id)
         self.editable_ids = set(self.asset_ids if editable_ids is None else editable_ids)
         self.all_editable=editable_ids is None
         self.loader = preview_queue(); self.loader.ready.connect(self.image_ready)
-        self.load_token = None; self.full_resolution = False
-        self.load_timer = QTimer(self); self.load_timer.setSingleShot(True); self.load_timer.setInterval(60)
-        self.load_timer.timeout.connect(self.request_image)
-        self.resize(1200, 850); self.setMinimumSize(850, 620)
-        layout = QVBoxLayout(self);layout.setContentsMargins(20,14,20,14);layout.setSpacing(12)
-        top=QHBoxLayout();self.info = QLabel(); self.info.setWordWrap(True);top.addWidget(self.info,1)
+        self.load_token = None; self.actual = False
+        self.displayed_asset = None
+        self.read_error = ''
+        self.decision_submit = None; self.decision_saves = {}
+        self.step = 1
+        screen = parent.window().screen() if parent is not None else self.screen()
+        available = screen.availableGeometry()
+        bounds = QRect(available.topLeft(), available.size() * 0.7)
+        bounds.moveCenter(available.center())
+        self.setGeometry(bounds)
+        layout = QVBoxLayout(self);layout.setContentsMargins(8,8,8,8);layout.setSpacing(6)
+        top=QHBoxLayout();self.info = QLabel(); self.info.setWordWrap(True);self.info.setTextFormat(Qt.TextFormat.PlainText);top.addWidget(self.info,1)
+        self.position=QLabel();top.addWidget(self.position)
+        self.notice=QLabel();self.notice.setObjectName('muted');self.notice.setTextFormat(Qt.TextFormat.PlainText);self.notice.setWordWrap(True);self.notice.setMaximumWidth(340);top.addWidget(self.notice)
         close=QPushButton('关闭 ×');close.setObjectName('quiet');close.clicked.connect(self.accept);top.addWidget(close);layout.addLayout(top)
-        bar = QHBoxLayout()
         self.previous_button = QPushButton(self);self.previous_button.hide();self.previous_button.clicked.connect(lambda: self.navigate(-1))
         self.next_button = QPushButton(self);self.next_button.hide();self.next_button.clicked.connect(lambda: self.navigate(1))
         self.view = ImageView(); layout.addWidget(self.view, 1)
-        self.view.setBackgroundBrush(QColor('#10131c'))
+        self.view.setBackgroundBrush(QColor('#101114'))
         self.state = QLabel()
         actions = QHBoxLayout()
+        self.guides_button=QPushButton('辅助线');self.guides_button.setCheckable(True)
+        self.guides_button.setStyleSheet('QPushButton:checked {background:#254D3C;color:#E6F5EC;}')
+        self.guides_button.toggled.connect(self.view.set_guides);actions.addWidget(self.guides_button)
         actions.addStretch();actions.addWidget(self.state)
         self.keep_button = QPushButton("保留  K")
         self.delete_button = QPushButton("标记待删  D")
@@ -395,93 +525,151 @@ class PhotoPreviewDialog(QDialog):
     def synchronize(self,asset_ids):
         """Refresh a live queue without decoding the same current image again."""
         current=self.current_id;index=self.index
-        self.asset_ids=list(dict.fromkeys(asset_ids))
+        ids=list(dict.fromkeys(asset_ids));changed=ids!=self.asset_ids;self.asset_ids=ids
         if self.all_editable:self.editable_ids=set(self.asset_ids)
         else:self.editable_ids.intersection_update(self.asset_ids)
         if not self.asset_ids:self.reject();return
         self.index=self.asset_ids.index(current) if current in self.asset_ids else min(index,len(self.asset_ids)-1)
-        asset=self.store.asset(self.current_id)
-        signature=(asset['id'],asset['size'],asset['mtime_ns'])
+        asset=self.indexed_assets().get(self.current_id) or self.store.asset(self.current_id)
+        signature=(asset['id'],asset['path'],asset['size'],asset['mtime_ns'])
         if signature!=getattr(self,'display_identity',None):self.show_current()
         else:
-            self.info.setText(f"{self.index+1} / {len(self.asset_ids)}　{asset['path']}");self.update_state()
+            self.asset=asset; self.update_info(); self.update_state()
+            if changed and self.isVisible() and self.load_token is None:self.prefetch_neighbors()
+
+    def update_info(self):
+        asset=self.displayed_asset or self.asset
+        self.info.setText(Path(asset['path']).name);self.info.setToolTip(asset['path']);self.setWindowTitle(Path(asset['path']).name)
+        self.position.setText(f'第{self.index+1}张，共{len(self.asset_ids)}张')
+        caption=''
+        if self.load_token is not None:
+            caption = '正在读取…'
+        elif self.read_error:
+            caption = f'读取失败：{self.read_error}'
+        if self.displayed_asset and self.displayed_asset['id'] != self.current_id:
+            caption += f"\n当前画面：{Path(self.displayed_asset['path']).name}"
+        self.notice.setText(caption.strip())
+
+    def indexed_assets(self):
+        parent = self.parentWidget()
+        if getattr(parent, 'store', None) is self.store and getattr(parent, 'root', None) == self.root:
+            return getattr(parent, 'asset_by_id', {})
+        return {}
 
     def show_current(self):
-        asset = self.store.asset(self.current_id)
-        self.display_identity=(asset['id'],asset['size'],asset['mtime_ns'])
-        self.setWindowTitle(f"{self.index+1}/{len(self.asset_ids)} · {Path(asset['path']).name}")
-        self.info.setText(f"{self.index+1} / {len(self.asset_ids)}　{asset['path']}")
+        self.asset = asset = self.indexed_assets().get(self.current_id) or self.store.asset(self.current_id)
+        self.display_identity=(asset['id'],asset['path'],asset['size'],asset['mtime_ns'])
         self.previous_button.setEnabled(self.index > 0); self.next_button.setEnabled(self.index < len(self.asset_ids)-1)
-        self.loader.cancel(self.load_token); self.load_token = None; self.full_resolution = False
-        self.view.set_pixmap(asset_thumbnail(self.runtime, self.root, asset, allow_source=False))
-        self.info.setText(self.info.text() + "　正在加载清晰预览…")
-        if self.isVisible(): self.load_timer.start()
-        self.update_state()
+        self.stop_loading()
+        self.actual = False
+        if self.isVisible(): self.request_image()
+        else:
+            self.update_info(); self.update_state()
 
     def request_image(self):
         if not self.isVisible(): return
+        self.loader.cancel(self.load_token)
+        self.read_error = ''
         self.load_token = self.loader.token()
-        try:
-            asset = self.store.asset(self.current_id)
-            path = checked(self.root, asset["path"], True)
-            self.loader.request(self.load_token, path, None if self.full_resolution else QSize(2400, 2400))
-        except Exception as exc:
-            self.image_ready(self.load_token, QImage(), str(exc))
+        self.loader.request(self.load_token, self.asset['path'], None,
+                            root=Path(self.root), stamp=(self.asset['size'], self.asset['mtime_ns']), owner=self)
+        if self.load_token is not None:
+            self.update_info(); self.update_state()
 
     def image_ready(self, token, image, error):
         if token != self.load_token: return
-        base = self.info.text().split("　正在加载")[0]
-        if error:
-            self.info.setText(base + f"　读取失败：{error}"); return
-        self.view.set_pixmap(QPixmap.fromImage(image))
-        if self.full_resolution:
-            self.view.resetTransform(); self.view.fitted = False
-        self.info.setText(base)
+        self.load_token = None
+        self.read_error = error
+        if not error:
+            self.displayed_asset = self.asset
+            self.view.set_pixmap(QPixmap.fromImage(image))
+            if self.actual: self.view.actual_size()
+        self.actual = False
+        self.update_info(); self.update_state()
+        if not error: self.prefetch_neighbors()
 
-    def update_state(self):
-        asset = self.store.asset(self.current_id)
-        editable = self.current_id in self.editable_ids and asset["present"] and asset["role"] == "ordinary_jpeg" and not file_operation_locked(self,self.store,self.root,asset)
+    def prefetch_neighbors(self):
+        index = self.index + self.step
+        if not self.isVisible() or not 0 <= index < len(self.asset_ids): return
+        assets = self.indexed_assets()
+        asset = assets.get(self.asset_ids[index])
+        if asset and asset['present']:
+            self.loader.prefetch([(asset['path'], (asset['size'], asset['mtime_ns']))], root=Path(self.root), owner=self)
+
+    def action_asset(self):
+        asset = self.displayed_asset or self.asset
+        return self.indexed_assets().get(asset['id']) or self.store.asset(asset['id'])
+
+    def update_state(self, asset=None):
+        asset = asset or self.action_asset()
+        aid = asset['id']
+        editable = aid in self.editable_ids and asset["present"] and asset["role"] == "ordinary_jpeg" and not file_operation_locked(self,self.store,self.root,asset)
         self.keep_button.setEnabled(editable)
         self.delete_button.setEnabled(editable and not asset["protected"])
         self.pending_button.setEnabled(editable and not asset["protected"])
-        suffix = " · 受保护，不能淘汰" if asset["protected"] else ""
-        if self.current_id not in self.editable_ids:
-            suffix += " · 仅作比较参照"
-        self.state.setText("当前：" + STATE_NAMES[asset["decision"]] + suffix)
+        suffix = "　受保护，不能淘汰" if asset["protected"] else ""
+        if aid not in self.editable_ids:
+            suffix += "　仅作比较参照"
+        if self.decision_saves.get(aid): suffix += '　保存中…'
+        prefix = f"{Path(asset['path']).name}　" if aid != self.current_id else '当前：'
+        self.state.setText(prefix + STATE_NAMES[asset["decision"]] + suffix)
         self.state.setStyleSheet('color:'+STATE_COLORS[asset['decision']])
 
     def navigate(self, delta):
         index = self.index + delta
         if 0 <= index < len(self.asset_ids):
-            self.index = index; self.show_current()
+            self.index = index; self.step = 1 if delta > 0 else -1; self.show_current()
 
     def load_full(self):
-        self.load_timer.stop(); self.loader.cancel(self.load_token)
-        self.full_resolution = True
-        self.info.setText(self.info.text().split("　正在加载")[0] + "　正在加载原始分辨率…")
-        self.request_image()
+        if self.load_token is not None:
+            self.actual = True
+        elif not self.view.item.pixmap().isNull():
+            self.view.actual_size()
+
+    def stop_loading(self):
+        self.loader.cancel(self.load_token); self.load_token = None
+        self.loader.prefetch(owner=self)
 
     def done(self, result):
-        self.load_timer.stop(); self.loader.cancel(self.load_token); self.load_token = None
+        self.stop_loading()
         super().done(result)
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.load_timer.start()
+        self.layout().activate()
+        self.request_image()
 
     def hideEvent(self, event):
-        self.load_timer.stop(); self.loader.cancel(self.load_token); self.load_token = None
+        self.stop_loading()
         super().hideEvent(event)
 
     def decide(self, decision):
         btn = {"keep": self.keep_button, "delete": self.delete_button, "pending": self.pending_button}[decision]
         if not btn.isEnabled():
             return
+        asset = self.action_asset()
+        aid = asset['id']
         try:
-            if file_operation_locked(self,self.store,self.root,self.store.asset(self.current_id)):
+            if file_operation_locked(self,self.store,self.root,asset):
                 raise ValueError('此照片正在执行文件操作，请完成后再修改')
-            context = self.context.get(self.current_id, "manual") if isinstance(self.context, dict) else self.context
-            self.store.decide([self.current_id], decision, context)
+            context = self.context.get(aid, "manual") if isinstance(self.context, dict) else self.context
+            if self.decision_submit is not None:
+                def done(error):
+                    if not isValid(self): return
+                    self.decision_saves[aid] -= 1
+                    if not self.decision_saves[aid]: del self.decision_saves[aid]
+                    if self.action_asset()['id'] == aid:
+                        self.update_state()
+                        if error: self.state.setText('状态未保存　'+error)
+
+                self.decision_submit({aid: decision}, context, done=done)
+                self.decision_saves[aid] = self.decision_saves.get(aid, 0) + 1
+                self.update_state(asset)
+                return
+            self.store.decide([aid], decision, context)
         except ValueError as exc:
             QMessageBox.warning(self, "未修改状态", str(exc)); return
-        self.update_state(); self.decisionChanged.emit(self.current_id, decision)
+        saved = self.store.asset(aid)
+        if self.displayed_asset and self.displayed_asset['id'] == aid: self.displayed_asset = saved
+        if self.current_id == aid: self.asset = saved
+        self.update_state(saved); self.decisionChanged.emit(aid, decision)

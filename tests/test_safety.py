@@ -62,6 +62,35 @@ class PhotoCase(unittest.TestCase):
         with self.assertRaises(ValueError): self.store.decide([self.asset("DSC1.JPG")["id"]], "delete", "manual")
         self.assertTrue(jpg.exists())
 
+    def test_remove_selected_moves_copies_to_recoverable_backups(self):
+        jpg = self.jpg('DSC8.JPG'); raw = self.raw('DSC8.ARW')
+        xmp = raw.with_suffix('.xmp'); xmp.write_bytes(b'edit')
+        for source, folder in ((jpg,'jpg'),(raw,'raw'),(xmp,'raw')):
+            shutil.copy2(source,self.album/'精选'/folder/source.name)
+        self.inventory()
+        result=self.ops.remove_selected(self.album.name,self.asset(jpg.name))
+        self.assertEqual(result['done'],3,result.get('error'))
+        self.assertTrue(all(path.is_file() for path in (jpg,raw,xmp)))
+        self.assertFalse(self.asset(jpg.name)['protected'])
+        self.assertTrue((self.root/'已删除备份'/self.album.name/'精选'/jpg.name).is_file())
+        self.assertTrue((self.album/'deleteraw'/raw.name).is_file())
+        journal=self.store.one('SELECT id FROM journal WHERE dst LIKE ?',(f'%/精选/{jpg.name}',))
+        self.ops.restore(journal['id'])
+        self.assertTrue((self.album/'精选/jpg'/jpg.name).is_file())
+        self.assertTrue(self.asset(jpg.name)['protected'])
+
+    def test_add_selected_checks_inventory_once_and_indexes_new_protection(self):
+        jpg=self.jpg('DSC9.JPG');raw=self.raw('DSC9.ARW')
+        self.inventory();asset=self.asset(jpg.name)
+        self.store.decide([asset['id']],'delete','manual')
+        with patch.object(self.ops,'inventory',wraps=self.ops.inventory) as inventory:
+            result=self.ops.add_to_selected(self.album.name,asset)
+        self.assertEqual(inventory.call_count,1)
+        self.assertTrue(result['selected'],result.get('error'))
+        self.assertTrue((self.album/'精选/raw'/raw.name).is_file())
+        self.assertTrue(self.asset(jpg.name)['protected'])
+        self.assertEqual(self.asset(jpg.name)['decision'],'keep')
+
     def test_renamed_exact_selected_copy_binds_to_original(self):
         jpg = self.jpg("DSC1.JPG"); self.raw("DSC1.ARW")
         shutil.copy2(jpg, self.album / "精选/jpg/自己改名.JPG")

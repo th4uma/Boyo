@@ -8,20 +8,27 @@ Boyo 是 Python / PySide6 原生 Windows 应用，源码位于 `src/boyo`。当�
 ..\local\environment\Scripts\python.exe .\launcher.py
 ```
 
-通过 `launcher.py` 或 `run.cmd` 启动，会把临时文件、字节码和模型缓存放到 `local`，保持源码目录整洁。
+通过 `launcher.py` 或 `启动Boyo.cmd` 启动，会把临时文件、字节码和模型缓存放到 `local`，保持源码目录整洁。
 
 ## 模块划分
 
 | 模块 | 职责 |
 | --- | --- |
-| `native_ui`、`workspace_ui`、`review_viewer` | 主工作区、缩略图复核和独立大图 |
+| `gui`、`ui`、`group_navigation` | 界面组合、信号与交互、工作区布局和分组导航 |
+| `library_loader` | 异步图库快照、读取代次、取消过期读取、决策覆盖 |
+| `task_scheduler` | 有界队列、读任务重排、Qt 后台线程生命周期 |
+| `decision_writer` | 串行保存决策、逐图库计数与重叠请求 |
+| `file_workflow` | 文件检查、执行、恢复、图集导出及计划状态管理 |
+| `review_workflow` | 扫描/分析、复核建议采用、二次筛查与组内重分类 |
+| `view_models` | 纯数据投影、复核锚点、待删本轮救回列表、缓存统计 |
+| `photo_widgets`、`thumbnail_loader`、`review_viewer` | 独立大图窗口、缩略图加载和文件配对预览 |
 | `scanner`、`analysis`、`grouping`、`screening` | 扫描、特征缓存、相似构图及候选 |
 | `quality`、`motion_quality` | 清晰度、曝光和方向性模糊测量 |
 | `operations`、`matching`、`protection_watch` | 文件配对、保护校验、移动与复制日志 |
 | `collections` | 图集成员、占用、自动选图和导出 |
 | `preferences`、`embeddings`、`auto_learning` | 反馈、小模型与后台验证 |
 | `xmp_style`、`photoshop_renderer`、`colour_match` | XMP 参考渲染与色调匹配 |
-| `config`、`store`、`portability` | 本机数据、SQLite 和工作区迁移 |
+| `config`、`store`、`portability` | 本机数据、SQLite 和图库定位 |
 
 应用名称与图标配置位于 `branding.py`。`launcher.py` 通过 `BOYO_LOCAL` 指定运行数据目录，默认使用源码目录同级的 `local`。
 
@@ -31,7 +38,7 @@ Boyo 是 Python / PySide6 原生 Windows 应用，源码位于 `src/boyo`。当�
 powershell -NoProfile -ExecutionPolicy Bypass -File .\运行检查.ps1
 ```
 
-脚本将临时目录设为 `local/tmp`，运行 `unittest` 全集。测试涵盖保护关系、移动与恢复、图集去重、习惯学习、迁移及界面交互；测试照片在临时目录创建。
+脚本将临时目录设为 `local/tmp`，运行 `unittest` 全集。测试涵盖保护关系、移动与恢复、图集去重、习惯学习、图库定位及界面交互；测试照片在临时目录创建。
 
 XMP 自动化测试使用替代渲染器检查参数传递、源文件保护和导出校验；Adobe 渲染效果由单独的集成验证覆盖。
 
@@ -49,6 +56,17 @@ XMP 自动化测试使用替代渲染器检查参数传递、源文件保护和�
 
 `pyproject.toml` 定义基础 Python 包及图标、Adobe 脚本资源。完整桌面环境由 `安装环境.ps1` 建立，包括 Python 运行时、视觉学习依赖和模型权重。
 
+在源码目录安装打包依赖并构建Windows便携版。
+
+```powershell
+..\local\environment\Scripts\python.exe -m pip install -r requirements-build.txt --target ..\local\tmp\build-tools
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+`Boyo.spec`将启动模块集中存放，构建产物位于`local/tmp/package-output/Boyo`。加`-Deploy`会将`Boyo.exe`和`app`放到工具根目录。后台学习通过同一程序的`--learning-worker`入口运行。
+
+便携版包含构建目录内的 `Boyo.exe`、`app`，以及 `local/models/dinov2-small` 中的官方固定预训练权重和校验清单。禁止附带图库数据库、个人学习模型、用户设置和运行缓存。
+
 ## 源码结构
 
 ```text
@@ -56,5 +74,5 @@ src/boyo/          桌面界面与业务模块
 tests/             自动化测试
 docs/              技术与使用文档
 launcher.py        启动入口与运行环境配置
-portable_env.py    环境路径修复
+portable_env.py    开发环境路径准备
 ```

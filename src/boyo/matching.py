@@ -7,7 +7,7 @@ from .vision import MATCH_VERSION, Matcher, is_duplicate, is_related
 from .screening import SECONDARY_STRENGTH
 
 
-def find_neighbors(store, runtime, album, assets, features, strength, progress, control,review_neighbors=None):
+def find_neighbors(store, runtime, album, assets, features, strength, progress, control,review_neighbors=None, *, scoped=False):
     import cv2
     import numpy as np
     from sklearn.neighbors import NearestNeighbors
@@ -40,7 +40,19 @@ def find_neighbors(store, runtime, album, assets, features, strength, progress, 
             # Nearby frames also cover changed crops that global hashes miss.
             for j in range(i+1,min(i+frame_limit+1,len(assets))): pairs.add((i,j))
         progress(min(start+32,len(assets)),len(assets),'正在检索可能重复的构图')
-    cache={r['cache_key']:json.loads(r['data']) for r in store.rows('SELECT * FROM pair_matches WHERE album=?',(album,))}
+    thumbs = [thumbnail_path(runtime,a) for a in assets]
+    def pair_key(i,j):
+        return hashlib.sha256((MATCH_VERSION+'|'+ '|'.join(sorted((thumbs[i].name,thumbs[j].name)))).encode()).hexdigest()
+    if scoped:
+        keys = {pair:pair_key(*pair) for pair in pairs}
+        values = list(keys.values())
+        rows = []
+        for start in range(0,len(values),500):
+            part=values[start:start+500]
+            rows.extend(store.rows('SELECT cache_key,data FROM pair_matches WHERE cache_key IN ('+','.join('?' for _ in part)+')', part))
+    else:
+        rows = store.rows('SELECT cache_key,data FROM pair_matches WHERE album=?',(album,))
+    cache={r['cache_key']:json.loads(r['data']) for r in rows}
     matcher=Matcher(); writes=[]
     def flush():
         if writes:
@@ -51,8 +63,8 @@ def find_neighbors(store, runtime, album, assets, features, strength, progress, 
         for index,(i,j) in enumerate(sorted(pairs)):
             if not control.checkpoint(): return None
             a,b=assets[i],assets[j]; fa,fb=features[a['id']],features[b['id']]
-            pa,pb=thumbnail_path(runtime,a),thumbnail_path(runtime,b)
-            key=hashlib.sha256((MATCH_VERSION+'|'+ '|'.join(sorted((pa.name,pb.name)))).encode()).hexdigest()
+            pa,pb=thumbs[i],thumbs[j]
+            key=keys[i,j] if scoped else pair_key(i,j)
             exact=fa.get('sha256') and fa['sha256']==fb.get('sha256')
             if exact:
                 evidence={'method':'exact','reason':'文件内容完全相同'}

@@ -124,6 +124,7 @@ class CullingTests(unittest.TestCase):
         screen_quality(self.store,self.runtime,self.root,'test',self.settings,lambda *args:None,Control())
         window=MainWindow(self.store,self.runtime,self.root,self.settings)
         try:
+            window.photo_navigation.setCurrentRow(2)
             self.assertEqual(window.quality_grid.count(),2)
             self.assertEqual(set(window.quality_entries),{a['id'] for a in assets})
             items={window.quality_grid.item(i).data(Qt.ItemDataRole.UserRole):window.quality_grid.item(i) for i in range(2)}
@@ -136,6 +137,7 @@ class CullingTests(unittest.TestCase):
             for item in items.values(): item.setSelected(True)
             with patch.object(window,'refresh_quality_grid') as rebuild,patch.object(window,'load_visible_thumbnails') as image_read:
                 window.quality_decide('keep')
+                window.decision_pool.submit(lambda: None).result(timeout=5);app.processEvents()
                 rebuild.assert_not_called(); image_read.assert_not_called()
             self.assertTrue(all(a['decision']=='keep' for a in self.store.assets('test')))
             self.assertEqual(len(list((self.album/'jpg').iterdir())),2)

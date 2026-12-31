@@ -1,5 +1,5 @@
 """Scroll metadata freely and decode only the visible thumbnail range."""
-from PySide6.QtCore import QPoint,QTimer,QEvent,QObject
+from PySide6.QtCore import QPoint,QTimer,QEvent,QObject,Qt
 from PySide6.QtWidgets import QAbstractItemView,QListView,QStyledItemDelegate,QStyle,QStyleOptionViewItem
 
 
@@ -48,7 +48,7 @@ def visible_rows(grid,margin=True):
 class ScrollUpdates(QObject):
     def __init__(self,owner,grids,callback):
         super().__init__(owner)
-        self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(45)
+        self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(16)
         self.timer.timeout.connect(callback)
         for grid in grids:
             grid.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -58,8 +58,36 @@ class ScrollUpdates(QObject):
             grid.verticalScrollBar().valueChanged.connect(self.schedule)
             grid.horizontalScrollBar().valueChanged.connect(self.schedule)
 
-    def schedule(self,*args):self.timer.start()
+    def schedule(self,*args):
+        if not self.timer.isActive():self.timer.start()
 
     def eventFilter(self,watched,event):
         if event.type() in (QEvent.Type.Resize,QEvent.Type.Show):self.schedule()
         return False
+
+
+def capture_grid_position(grid):
+    current=grid.currentItem();rows=visible_rows(grid,False)
+    anchor=grid.item(rows[0]) if rows else current
+    return {'current':current.data(Qt.ItemDataRole.UserRole) if current else None,
+            'row':grid.currentRow(),'selected':{item.data(Qt.ItemDataRole.UserRole) for item in grid.selectedItems()},
+            'anchor':anchor.data(Qt.ItemDataRole.UserRole) if anchor else None,
+            'offset':grid.visualItemRect(anchor).top() if anchor else 0,'scroll':grid.verticalScrollBar().value()}
+
+
+def restore_grid_position(grid,state):
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtWidgets import QAbstractItemView
+    by_id={grid.item(row).data(Qt.ItemDataRole.UserRole):grid.item(row) for row in range(grid.count())}
+    current=by_id.get(state['current'])
+    if current is None and state['row']>=0 and grid.count():current=grid.item(min(state['row'],grid.count()-1))
+    grid.blockSignals(True);grid.clearSelection()
+    if current:grid.setCurrentItem(current,QItemSelectionModel.SelectionFlag.NoUpdate)
+    for aid in state['selected']:
+        if aid in by_id:by_id[aid].setSelected(True)
+    grid.blockSignals(False)
+    anchor=by_id.get(state['anchor'])
+    if anchor:
+        grid.scrollToItem(anchor,QAbstractItemView.ScrollHint.PositionAtTop)
+        grid.verticalScrollBar().setValue(grid.verticalScrollBar().value()-state['offset'])
+    else:grid.verticalScrollBar().setValue(state['scroll'])

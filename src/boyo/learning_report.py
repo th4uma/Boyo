@@ -44,9 +44,6 @@ def learning_report(store,runtime):
         f'当前记录：主动保留 {keep} 张、主动待删 {manual-keep} 张；批量采纳 {adopted} 张。',
         f'其中符合当前文件和决定状态的主动反馈 {evidence["photos"]} 张，来自 {evidence["albums"]} 个拍摄组。',
         f'上次验证后新增 / 修改 / 撤销 {new} 次主动选择；上次比较数不代表当前已重新计算。']
-    details+=scores or ['暂无可靠的提升数字；不会显示虚构的“了解程度”。']
-    details+=['学习仅影响同构图排序、构图差异保留和按相机区分的技术问题复核顺序；图集不参与。',
-        '正常保留、待删、撤销即可。积累约 12 次新选择后，空闲约 12 秒自动尝试验证，两次启动至少间隔 2 分钟；文件整理和分析优先。',
-        '所有处理都在本机。无需设置学习率或训练轮数；“同时分析照片数”和“额外间隔”仅控制运行资源。']
+    details+=scores or ['暂无可用的验证分数']
     return dict(manual=manual,keep=keep,delete=manual-keep,adopted=adopted,albums=evidence['albums'],eligible=evidence['photos'],pairs=state.get('pairs',0),
         updated=when,new=new,enabled=bool(enabled),enabled_items=enabled,reason=reason,details='\n\n'.join(details),state=state)

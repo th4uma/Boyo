@@ -38,5 +38,5 @@ $env:PYTHONPATH = Join-Path $repoRoot 'src'
 & $pythonPath -m boyo.model_setup --home $localRoot
 if ($LASTEXITCODE -ne 0) { throw '本地视觉权重下载失败；可重新运行本脚本续用缓存。' }
 & $bootstrapPython (Join-Path $repoRoot 'portable_env.py')
-if ($LASTEXITCODE -ne 0) { throw '迁移环境初始化失败。' }
+if ($LASTEXITCODE -ne 0) { throw '开发环境初始化失败。' }
 Write-Host '安装完成。双击 启动Boyo.cmd。'

@@ -9,10 +9,10 @@ from PySide6.QtWidgets import (
 )
 
 from .operations import Operations
-from .photo_widgets import PhotoCard, PhotoPreviewDialog, asset_thumbnail, file_operation_locked
+from .photo_widgets import PhotoCard, PhotoPreviewDialog, file_operation_locked
 from .review_viewer import PhotoViewer
 from .thumbnail_loader import thumbnail_loader
-from .browser_widgets import ScrollUpdates,visible_rows,QuietItemDelegate
+from .browser_widgets import ScrollUpdates,visible_rows
 
 
 class PlanDialog(QDialog):
@@ -49,7 +49,7 @@ class PlanDialog(QDialog):
                     alternatives.sort(key=lambda a: (a['id']!=references.get(aid,g['keep']),not a["protected"], a["decision"] != "keep"))
                     if alternatives:
                         self.references[aid] = alternatives[0]["id"]
-        self.setWindowTitle("待删看图复核 · 尚未移动文件" if self.candidate_ids else "文件操作清单 · 尚未执行")
+        self.setWindowTitle("待删看图复核　尚未移动文件" if self.candidate_ids else "文件操作清单　尚未执行")
         self.resize(1200, 790)
         layout = QVBoxLayout(self)
         self.summary = QLabel(); self.summary.setWordWrap(True); layout.addWidget(self.summary)
@@ -139,7 +139,7 @@ class PlanDialog(QDialog):
         actions = self.remaining_actions()
         copies = sum(a["action"] == "copy" for a in actions)
         jpgs = sum(self.action_assets.get(a.get("asset_id"), {}).get("role") == "ordinary_jpeg" for a in actions)
-        prefix = f"{self.plan.get('album','')} · 待删 JPG {jpgs} 张 · 已救回/撤销 {len(self.excluded_ids)} 张 · 仅跳过本次 {len(self.skipped_ids-self.excluded_ids)} 张 · " if self.candidate_ids else f"{self.plan.get('album','')} · "
+        prefix = f"{self.plan.get('album','')}　待删 JPG {jpgs} 张　已救回/撤销 {len(self.excluded_ids)} 张　仅跳过本次 {len(self.skipped_ids-self.excluded_ids)} 张　" if self.candidate_ids else f"{self.plan.get('album','')}　"
         self.summary.setText(prefix + f"共 {len(actions)} 个文件：移动 {len(actions)-copies} 个，复制 {copies} 个。尚未执行。")
         if self.tabs.currentWidget() is self.file_table:
             self.update_file_table()
@@ -163,7 +163,7 @@ class PlanDialog(QDialog):
             item.setToolTip(a["path"])
             item.setData(Qt.ItemDataRole.UserRole, aid); self.candidates.addItem(item)
         self.candidates.blockSignals(False)
-        self.page_label.setText(f'{len(self.candidate_ids)} 张 · 滚动浏览，双击查看大图')
+        self.page_label.setText(f'{len(self.candidate_ids)} 张　滚动浏览，双击查看大图')
         row = self.candidate_ids.index(selected) if selected in self.candidate_ids else 0
         self.candidates.setCurrentRow(max(0, min(row, self.candidates.count()-1)))
         self.load_plan_thumbnails()
@@ -200,7 +200,7 @@ class PlanDialog(QDialog):
         self.candidate_card.decisionRequested.connect(self.decide); self.cards.addWidget(self.candidate_card, 1)
         ref = self.album_assets.get(self.references[aid]) if aid in self.references else None
         if ref and ref["present"] and ref["decision"] != "delete":
-            self.reference_card = PhotoCard(ref, self.runtime, self.root, "同组比较参照 · 以当前状态为准", editable=False)
+            self.reference_card = PhotoCard(ref, self.runtime, self.root, "同组比较参照　以当前状态为准", editable=False)
             self.reference_card.previewRequested.connect(self.open_preview); self.cards.addWidget(self.reference_card, 1)
         else:
             self.reference_card = None

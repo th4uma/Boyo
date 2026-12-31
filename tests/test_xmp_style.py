@@ -26,7 +26,7 @@ XMP='''<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:rdf="http://www.w3.org/1999/02/
 
 class XmpStyleTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory(prefix='boyo-xmp-');self.root=Path(self.tmp.name);self.album=self.root/'A'
+        self.tmp=tempfile.TemporaryDirectory(prefix='boyo-xmp-');self.root=Path(self.tmp.name).resolve();self.album=self.root/'A'
         for folder in ('jpg','raw','成片'):(self.album/folder).mkdir(parents=True)
         image=Image.new('RGB',(320,240),(60,90,120));ImageDraw.Draw(image).rectangle((20,20,120,100),fill=(150,100,80));image.save(self.album/'jpg/1.JPG')
         image=Image.new('RGB',(320,240),(100,95,80));ImageDraw.Draw(image).rectangle((20,20,120,100),fill=(190,120,70));image.save(self.album/'成片/cover.JPG')

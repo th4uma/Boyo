@@ -27,13 +27,13 @@ class ProtectionWatchTests(unittest.TestCase):
 
     def tearDown(self):self.tmp.cleanup()
 
-    def test_unchanged_batch_reuses_protection_walk_but_still_hashes_every_move_twice(self):
+    def test_unchanged_batch_reuses_protection_walk_and_hashes_each_move_once(self):
         with ProtectionWatch(self.album) as watch:available=watch.active
         plan=self.ops.deletion('A')
         with patch('boyo.operations.sha256',wraps=sha256) as content_check:
             result=self.ops.execute(plan['id'])
         self.assertEqual(result['done'],3);self.assertEqual(result['state'],'done')
-        self.assertEqual(content_check.call_count,6)
+        self.assertEqual(content_check.call_count,3)
         if available:
             self.assertEqual(result['timings']['protection_walks'],1)
             self.assertEqual(result['timings']['protection_reuses'],3)

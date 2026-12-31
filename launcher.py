@@ -4,8 +4,10 @@ import sys
 from pathlib import Path
 
 repo = Path(__file__).resolve().parent
-# Accept the previous environment key only when the current key is absent.
-local = Path(os.environ.get("BOYO_LOCAL") or os.environ.get("LIUJI_LOCAL") or repo.parent / "local")
+if not getattr(sys, 'frozen', False):
+    sys.path.insert(0, str(repo / 'src'))
+from boyo.runtime_paths import runtime_home
+local = runtime_home()
 for folder in ("tmp", "cache/pycache", "cache/huggingface", "cache/matplotlib", "cache/qt"):
     (local / folder).mkdir(parents=True, exist_ok=True)
 sys.pycache_prefix = str(local / "cache" / "pycache")
@@ -16,12 +18,18 @@ for key, value in {
     "MKL_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1",
 }.items():
     os.environ[key] = value
-sys.path.insert(0, str(repo / "src"))
 
 if __name__ == "__main__":
     try:
-        from boyo.cli import main
-        main()
+        if getattr(sys, 'frozen', False):
+            import multiprocessing
+            multiprocessing.freeze_support()
+        if '--learning-worker' in sys.argv:
+            sys.argv.remove('--learning-worker')
+            from boyo.learning_worker import main
+        else:
+            from boyo.cli import main
+        sys.exit(main() or 0)
     except Exception:
         import traceback
         details = traceback.format_exc()

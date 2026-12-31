@@ -12,9 +12,11 @@
 | Pillow | 图片读取、EXIF 方向、缩略图 | https://github.com/python-pillow/Pillow |
 | NumPy / SciPy / PyWavelets | 数值计算及 ImageHash 依赖 | 各项目官方分发 |
 | rawpy / LibRaw | RAW 内嵌预览 | https://github.com/letmaik/rawpy |
-| PySide6 / Qt | Windows 桌面界面 | https://doc.qt.io/qtforpython-6/ |
+| PySide6 / Qt | Windows 桌面界面；社区版 LGPL-3.0/GPL 多重许可 | https://doc.qt.io/qtforpython-6/ |
 | 已安装的 Photoshop / Adobe Camera Raw（可选） | 解释 Adobe XMP 并在临时 RAW 副本上渲染 | https://helpx.adobe.com/ie/photoshop/using/scripting.html |
 
 Python 依赖由安装脚本放入 `local/environment`。各组件的许可证与通知随其官方发行包提供。Photoshop / Camera Raw 为可选的外部渲染软件，由用户另行安装。
 
-DINOv2 权重固定使用上游提交 `4610ca143709d58a633b6397a74412c2c3842454`，SHA-256 为 `04d27f3400d059fc0cfd7d17dd1909a75bf3ea8fb3eeb48b97cb99e57ee20081`。模型以 safetensors 格式加载，安装来源和校验信息记录在 `local/models/dinov2-small/manifest.json`。
+DINOv2 权重固定使用上游提交 `4610ca143709d58a633b6397a74412c2c3842454`，SHA-256 为 `04d27f3400d059fc0cfd7d17dd1909a75bf3ea8fb3eeb48b97cb99e57ee20081`。官方固定版本（https://huggingface.co/timm/vit_small_patch14_dinov2.lvd142m/tree/4610ca143709d58a633b6397a74412c2c3842454）使用 Apache-2.0。便携版包含原始 safetensors 权重（88,240,510 字节）及 `local/models/dinov2-small/manifest.json`，不包含个人学习模型。
+
+Windows 便携构建收集运行环境发行包的许可文件、METADATA 许可声明、Python 及 PyInstaller 许可，并排除未使用的 GPL-only Qt Virtual Keyboard 插件。详见 docs/BINARY_DISTRIBUTION.md；公开二进制前必须核实对应源码供给与许可要求。

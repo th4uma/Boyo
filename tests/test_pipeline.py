@@ -113,17 +113,17 @@ class PipelineTests(unittest.TestCase):
         self.assertIn(saved["writer"], range(16)); self.assertEqual(saved["payload"], "x"*1000)
         self.assertEqual(list((self.runtime.home / "settings").glob("*.tmp")), [])
 
-    def test_settings_sharing_retry_has_a_fixed_limit(self):
-        with patch("boyo.settings_io.os.replace", side_effect=PermissionError("sharing")) as replace, patch("boyo.settings_io.time.sleep"):
+    def test_settings_write_failure_is_returned_without_hidden_retries(self):
+        with patch("boyo.settings_io.os.replace", side_effect=PermissionError("sharing")) as replace:
             with self.assertRaises(PermissionError): atomic_json(self.runtime.home / "settings/test.json", {})
-            self.assertEqual(replace.call_count, 4)
+            self.assertEqual(replace.call_count, 1)
         self.assertFalse(list((self.runtime.home / "settings").glob("*.tmp")))
 
-    def test_corrupt_settings_does_not_prevent_startup_and_old_default_delay_migrates(self):
+    def test_corrupt_settings_is_reported_and_old_default_delay_migrates(self):
         path = self.runtime.home / "settings/settings.json"
         path.write_text("{broken", encoding="utf-8")
-        with self.assertLogs(level="ERROR"):
-            self.assertEqual(self.runtime.settings()["delay_ms"], 0)
+        with self.assertRaises(json.JSONDecodeError):
+            self.runtime.settings()
         path.write_text('{"delay_ms":60}', encoding="utf-8")
         self.assertEqual(self.runtime.settings()["delay_ms"], 0)
         path.write_text('{"delay_ms":100}', encoding="utf-8")
@@ -185,6 +185,33 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(window.gallery.count(), 8)
         window.close(); window.deleteLater(); self.app.processEvents()
 
+    def test_saved_file_workspace_is_ready_on_first_paint_and_reuses_panels(self):
+        from boyo.gui import MainWindow
+        key = self.store.path.stem + "|" + self.album.name
+        settings = dict(self.settings, last_album=self.album.name, ui_positions={key: {"workspace": "files"}})
+        window = MainWindow(self.store, self.runtime, self.root, settings, defer_loading=True)
+        try:
+            ready = QSignalSpy(window.ready)
+            window.show()
+            deadline = time.monotonic() + 5
+            while not ready.count() and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertEqual(ready.count(), 1)
+            self.assertEqual(window.workspaces.currentIndex(), 1)
+            panel = window.file_panels["fill_raw"]
+            self.assertTrue(panel.isVisible())
+            window.file_navigation.setCurrentRow(2)
+            self.assertTrue(window.journal.isVisible() or window.history_stack.currentIndex() == 1)
+            window.workspaces.setCurrentIndex(0)
+            window.workspaces.setCurrentIndex(1)
+            self.app.processEvents()
+            self.assertIs(window.file_panels["fill_raw"], panel)
+            self.assertEqual(window.file_stack.currentIndex(), 2)
+        finally:
+            window.close()
+            window.thumbnail_loader.pool.waitForDone(5000)
+            window.thumbnail_loader.cache_pool.waitForDone(5000)
+
     def test_uncached_gallery_thumbnails_decode_in_background_and_stop_when_hidden(self):
         from boyo.gui import MainWindow
         from boyo.thumbnail_loader import read_image
@@ -204,11 +231,15 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(window.gallery.count(), 8)
                 self.assertTrue(all(not window.gallery.item(i).icon().isNull() for i in range(8)))
                 from boyo.imaging import thumbnail_path
-                self.assertTrue(all(thumbnail_path(self.runtime, a).exists() for a in window.assets if a["role"] == "ordinary_jpeg"))
+                paths=[thumbnail_path(self.runtime,a) for a in window.assets if a['role']=='ordinary_jpeg']
+                deadline=time.monotonic()+5
+                while not all(path.exists() for path in paths) and time.monotonic()<deadline:QTest.qWait(10)
+                self.assertTrue(all(path.exists() for path in paths))
                 self.assertTrue(calls); self.assertTrue(all(t != main_thread for t in calls))
                 self.assertEqual(window.thumbnail_loader.pool.maxThreadCount(), 1)
         finally:
             window.close(); window.thumbnail_loader.pool.waitForDone(2000)
+            window.thumbnail_loader.cache_pool.waitForDone(5000)
             self.app.processEvents(); window.deleteLater()
 
     def test_full_launcher_starts_repeatedly_with_isolated_runtime(self):

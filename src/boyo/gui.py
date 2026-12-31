@@ -1,153 +1,153 @@
 from __future__ import annotations
-
 import json
-import logging
+import sys
 from pathlib import Path
-
-from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSize,Qt,QTimer,Signal,Slot,QItemSelectionModel,QSignalBlocker
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QListWidget,
-    QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSpinBox,
-    QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
-)
-
-from .tasks import Control, ProgressReporter
+from PySide6.QtWidgets import QApplication,QAbstractItemView,QAbstractSpinBox,QComboBox,QFileDialog,QInputDialog,QLineEdit,QListWidgetItem,QMainWindow,QMenu,QMessageBox,QTableWidgetItem,QTextEdit,QVBoxLayout,QWidget
+from .library_loader import LibraryLoader,list_albums,read_review
+from .decision_writer import DecisionWriter
+from .file_workflow import FileWorkflow
+from .task_scheduler import TaskScheduler,READ_TASKS,SELECT_TASKS,SPLIT_TASK
 from .collections import Collections
-from .fs import EXCLUDED
-from .operations import Operations
-from .photo_widgets import PhotoCard, PhotoPreviewDialog, THUMBNAILS
-from .imaging import thumbnail_path
+from .photo_widgets import PhotoCard,PhotoPreviewDialog,file_operation_locked
 from .plan_dialog import PlanDialog
 from .scanner import Scanner
-from .store import Store
 from .thumbnail_loader import thumbnail_loader
-from .grouping import group_members, group_references, member_context, decision_contexts
+from .grouping import REVIEW_LIMIT,group_members,group_references,member_context,decision_contexts
 from .auto_learning import AutoLearning
-from .branding import APP_NAME,APP_TITLE,app_icon
+from .branding import APP_TITLE,app_icon
+from .settings_io import SettingsWriter
+from .native_theme import BOYO_STYLE
+from .native_delegates import NavigationDelegate,ThumbnailDelegate,FixedItemDelegate
+from .thumbnail_geometry import card_geometry,CELL_GUTTER
+from .browser_widgets import ScrollUpdates,visible_rows,capture_grid_position,restore_grid_position
+from .view_models import gallery_projection,review_projection,review_anchor,workspace_summary,quality_projection,set_slot_projection
+from .screening import SECONDARY
+from .review_workflow import adoption_decisions,split_job,secondary_job,scan_job,analysis_job,quality_job
+from .ui import build_ui,build_files
 
-
-STYLE = """
-QMainWindow,QDialog {background:#10251e;color:#eaf2ed;}
-QWidget {font-family:'Microsoft YaHei';font-size:13px;color:#eaf2ed;}
-QLabel#title {font-size:28px;font-weight:700;color:#f0f7ed;}
-QLabel#muted {color:#9fb8aa;}
-QPushButton {background:#234538;border:1px solid #3b6653;padding:8px 13px;border-radius:6px;}
-QPushButton:hover {background:#315e49;}
-QPushButton:disabled {color:#71877b;background:#1b3027;}
-QComboBox,QSpinBox {background:#1b352b;padding:6px;border:1px solid #3b6653;border-radius:5px;}
-QListWidget,QTableWidget,QTextEdit {background:#142e24;border:1px solid #31503f;border-radius:6px;}
-QListWidget::item {padding:7px;border-bottom:1px solid #244333;}
-QListWidget::item:selected {background:#34684c;}
-QHeaderView::section {background:#234538;color:#dcebe0;padding:6px;border:0;}
-QTabWidget::pane {border:0;}
-QTabBar::tab {background:#1b352b;padding:11px 18px;margin-right:4px;border-radius:5px;}
-QTabBar::tab:selected {background:#367350;}
-QProgressBar {border:1px solid #31503f;border-radius:5px;text-align:center;background:#142e24;}
-QProgressBar::chunk {background:#4b9867;}
-QCheckBox {spacing:7px;}
-QFrame#photoCard {background:#1b352b;border:1px solid #3b6653;border-radius:7px;}
-"""
 
 ROLES = {"ordinary_jpeg": "普通 JPG", "ordinary_raw": "RAW", "selected_jpeg": "精选 JPG",
          "selected_raw": "精选 RAW", "finished": "成片", "extra_image": "附加图片", "sidecar": "附属文件", "other": "其他"}
 DECISIONS = {"pending": "未决定", "keep": "保留", "delete": "待删"}
 
 
-def button(text, fn, layout):
-    b = QPushButton(text); b.clicked.connect(fn); layout.addWidget(b); return b
+class MainWindow(QMainWindow):
+    decision_saved=Signal(object,object,object)
+    secondary_marks_cleared=Signal(object)
+    read_ready=Signal(object,object,object)
+    ready=Signal()
 
-
-def table(columns):
-    t = QTableWidget(0, len(columns)); t.setHorizontalHeaderLabels(columns)
-    t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-    t.horizontalHeader().setStretchLastSection(True)
-    return t
-
-
-class Worker(QObject):
-    progress = Signal(int, int, str)
-    succeeded = Signal(object)
-    failed = Signal(str)
-    finished = Signal()
-
-    def __init__(self, fn, control):
-        super().__init__(); self.fn, self.control = fn, control
-
-    def run(self):
-        try:
-            self.succeeded.emit(self.fn(ProgressReporter(self.progress.emit), self.control))
-        except Exception as exc:
-            logging.exception("后台任务失败")
-            self.failed.emit(str(exc))
-        finally:
-            self.finished.emit()
-
-
-class BaseWindow(QMainWindow):
     def __init__(self, store, runtime, root, settings, defer_loading=False):
         super().__init__()
-        self.store, self.runtime, self.root, self.settings = store, runtime, root, settings
-        self.album = None; self.assets = []; self.page = 0; self.group_data = []; self.review_page=0
-        self.asset_by_id = {}; self.group_rows = {}
-        self.gallery_dirty = False; self.preview_open = False
-        self.quality_page = 0; self.quality_results = []; self.quality_entries = {}
-        self.thumbnail_loader = thumbnail_loader()
-        self.gallery_thumb_owner = self.thumbnail_loader.new_owner(); self.set_thumb_owner = self.thumbnail_loader.new_owner()
-        self.quality_thumb_owner = self.thumbnail_loader.new_owner()
-        loader, owners = self.thumbnail_loader, (self.gallery_thumb_owner, self.set_thumb_owner, self.quality_thumb_owner)
-        self.destroyed.connect(lambda: [loader.cancel(owner) for owner in owners])
-        self.thread = None; self.worker = None; self.control = None; self.task_done = None
-        self.collections = Collections(store, root)
-        self.setWindowTitle(APP_TITLE); self.setWindowIcon(app_icon())
-        self.resize(1400, 900); self.setMinimumSize(1000, 680); self.setStyleSheet(STYLE)
-        body = QWidget(); self.setCentralWidget(body); layout = QVBoxLayout(body)
-        header = QHBoxLayout(); title = QLabel(APP_NAME); title.setObjectName("title"); header.addWidget(title)
-        subtitle = QLabel("精选由你决定，让重复照片更容易整理"); subtitle.setObjectName("muted"); header.addWidget(subtitle); header.addStretch()
-        self.workspace_button = button("切换工作区", self.choose_workspace, header)
-        layout.addLayout(header)
-        tools = QHBoxLayout()
-        self.album_picker = QComboBox(); self.album_picker.setMinimumWidth(280); tools.addWidget(self.album_picker)
-        self.scan_button = button("扫描并分析", self.scan, tools)
-        self.scan_button.setToolTip("扫描完整成功后自动分析；失败或取消时停止。只生成建议，不移动照片。")
-        self.analyze_button = button("重新分析", self.start_analysis, tools)
-        self.analyze_button.setToolTip("调整强度后重新分析，未变化的照片复用缓存。")
-        self.quality_button = button('筛查废片', self.start_quality, tools)
-        self.quality_button.setToolTip('独立检查模糊、疑似虚焦和严重曝光异常，不需要先做重复图对比。')
-        self.strength = QComboBox(); self.strength.addItems(["保守", "适中", "较强"]); self.strength.setCurrentText(settings["strength"])
-        self.strength.setToolTip('保守：非常接近的构图；适中：容许轻微取景变化；较强：合并重合较多的同场景构图。均只生成复核建议。')
-        self.strength.currentTextChanged.connect(lambda value: self.save_setting("strength", value)); tools.addWidget(self.strength)
-        tools.addStretch()
-        self.pause_button = button("暂停", self.pause, tools); self.cancel_button = button("取消任务", self.cancel, tools)
-        self.pause_button.setEnabled(False); self.cancel_button.setEnabled(False)
-        layout.addLayout(tools)
-        self.summary = QLabel("选择一个拍摄组，点击“扫描并分析”生成精简建议。"); self.summary.setObjectName("muted"); layout.addWidget(self.summary)
-        self.tabs = QTabWidget(); layout.addWidget(self.tabs, 1)
-        self.build_gallery(); self.build_review(); self.build_files(); self.build_sets(); self.build_learning(); self.build_quality()
-        self.tabs.currentChanged.connect(self.tab_changed)
-        self.progress = QProgressBar(); self.progress.setRange(0, 100); self.progress.setValue(0); layout.addWidget(self.progress)
-        self.status = QLabel(f"工作区：{root}   |   单任务队列 · 无远程 API · 无永久删除"); self.status.setObjectName("muted"); layout.addWidget(self.status)
-        self.auto_learning=AutoLearning(self)
-        self.auto_learning.updated.connect(self.learning_updated)
-        if defer_loading:
-            self.summary.setText("正在读取照片库记录…")
-            QTimer.singleShot(10, self.load_albums)
-        else:
-            self.load_albums()
+        self.native_ready=False;self.native_set_members={}
+        self.asynchronous=defer_loading;self.restoring=False;self.closing=False;self.dirty=set()
+        self.loaded=False;self.first_paint=False
+        self.library_loader=LibraryLoader()
+        self.read_ready.connect(self.finish_refresh,Qt.ConnectionType.QueuedConnection)
+        self.photo_counts=None;self.review_screening_mode=None;self.quality_screening_mode=None;self.secondary_resolved_ids=set()
+        self.pending_queue_ids=None;self.deferred_results=False
+        self.tasks=TaskScheduler()
+        self.file_workflow=FileWorkflow()
+        self.delete_after_save=None
+        self.review_candidate=None;self.gallery_id=None;self.last_photo_task='ordinary'
+        self.workspace_counts=None;self.analysis_report_ready=False;self.quality_report_ready=False
+        self.gallery_items={};self.quality_items={};self.review_items={};self.completion_context=None
+        self.store,self.runtime,self.root,self.settings=store,runtime,root,settings
+        self.settings.setdefault('all_review_large',True);self.settings.setdefault('auto_advance',False)
+        self.settings_writer=SettingsWriter(runtime,self)
+        self.decisions=DecisionWriter(self.decision_saved.emit)
+        self.decision_saved.connect(self.finish_decisions,Qt.ConnectionType.QueuedConnection)
+        self.secondary_marks_cleared.connect(self.refresh_secondary_marks)
+        self.album=None;self.assets=[];self.group_data=[]
+        self.asset_by_id={};self.group_rows={};self.selected_keys=set();self.gallery_dirty=False;self.previews=set();self.review_card_pool=[]
+        self.quality_results=[];self.quality_entries={}
+        self.thumbnail_loader=thumbnail_loader()
+        self.gallery_thumb_owner=self.thumbnail_loader.new_owner();self.set_thumb_owner=self.thumbnail_loader.new_owner()
+        self.quality_thumb_owner=self.thumbnail_loader.new_owner()
+        self.set_candidate_thumb_owner=self.thumbnail_loader.new_owner()
+        loader=self.thumbnail_loader
+        owners=(self.gallery_thumb_owner,self.set_thumb_owner,self.quality_thumb_owner,self.set_candidate_thumb_owner)
+        self.destroyed.connect(lambda:[loader.cancel(owner) for owner in owners])
+        self.collections=Collections(store,root)
+        self.setWindowTitle(APP_TITLE);self.setWindowIcon(app_icon());self.resize(1400,900);self.setMinimumSize(1000,680)
+        self.setStyleSheet(BOYO_STYLE)
+        build_ui(self)
+        self.auto_learning=AutoLearning(self);self.auto_learning.updated.connect(self.learning_updated)
+        self.auto_learning.activityChanged.connect(self.update_learning_activity)
+        self.scroll_updates=ScrollUpdates(self,[self.gallery,self.compare,self.quality_grid,self.set_grid,self.set_candidates],self.load_visible_thumbnails)
+        for navigation in (self.photo_navigation,self.file_navigation,self.set_list):navigation.setItemDelegate(NavigationDelegate(navigation))
+        for grid,kind in ((self.gallery,'gallery'),(self.quality_grid,'quality'),(self.set_grid,'set'),(self.set_candidates,'candidate')):grid.setItemDelegate(ThumbnailDelegate(self,kind,grid))
+        self.compare.setItemDelegate(FixedItemDelegate(self.compare))
+        self.native_ready=True
+        self.update_busy_controls();self.update_learning_activity()
+        if defer_loading:QTimer.singleShot(0,self.load_albums)
+        else:self.load_albums()
+
+    @property
+    def read_context(self):
+        return self.library_loader.context
+
+    @property
+    def task_queue(self):
+        return self.tasks.queue
+
+    @property
+    def thread(self):
+        return self.tasks.thread
+
+    @property
+    def control(self):
+        return self.tasks.control
+
+    @property
+    def task_context(self):
+        return self.tasks.context
+
+    @property
+    def decision_pool(self):
+        return self.decisions.pool
+
+    @property
+    def saving_decisions(self):
+        return self.decisions.pending
+
+    @property
+    def saving_ids(self):
+        return self.decisions.ids
+
+    @property
+    def file_results(self):
+        return self.file_workflow.records
+
+    @property
+    def closed_export_panels(self):
+        return self.file_workflow.closed_exports
 
     def save_setting(self, key, value):
         if self.settings.get(key) == value: return
         self.settings[key] = value
-        try:
-            self.runtime.save_settings(self.settings)
-        except OSError:
-            logging.exception("本次设置暂未写入；程序继续运行")
+        self.settings_writer.save(self.settings)
 
-    def show_error(self, error):
+    @Slot(str)
+    def show_error(self,error):
+        context=(self.completion_context or self.task_context)
+        if context and context['kind'] in SELECT_TASKS:
+            text=f"{context['album']}　{context['kind']}未完成　{error}"
+            self.status.setText(text);self.status.setToolTip(text);return
+        if context and context.get('operation_key'):
+            key=context['operation_key'];previous=self.file_results.get(key,{})
+            self.set_file_result(key,dict(previous,context=dict(context),state='error',message='未完成：'+str(error)))
+            self.status.setText(f"{context['album']}　未完成：{error}");self.sync_file_results();return
         QMessageBox.warning(self, "未完成", str(error))
+
+    @Slot(str)
+    def settings_saved(self, error):
+        if error:
+            self.settings_notice.setToolTip(error); self.settings_notice.show()
+        elif self.settings_writer.unsaved is None:
+            self.settings_notice.hide()
 
     def safe(self, fn):
         try:
@@ -155,142 +155,310 @@ class BaseWindow(QMainWindow):
         except Exception as exc:
             self.show_error(exc)
 
-    def load_albums(self):
+    def load_albums(self,context=None):
+        context=context or self.current_context()
         preferred = self.settings.get("last_album")
         self.album_picker.blockSignals(True); self.album_picker.clear()
-        for p in sorted(self.root.iterdir(), key=lambda p: p.name):
-            if p.is_dir() and not p.name.startswith(".") and p.name.lower() not in EXCLUDED:
-                self.album_picker.addItem(p.name)
+        self.album_picker.addItems(list_albums(context['root']))
         if preferred and self.album_picker.findText(preferred) >= 0:
             self.album_picker.setCurrentText(preferred)
         self.album_picker.blockSignals(False)
         if self.album_picker.count():
-            self.select_album(self.album_picker.currentText())
+            self.select_album(self.album_picker.currentText(),context=context)
+        else:self.refresh(context={**context,'album':None},restore=True)
         self.album_picker.currentTextChanged.connect(self.select_album, Qt.ConnectionType.UniqueConnection)
 
     def choose_workspace(self):
+        self.remember_work_position();self.flush_work_position()
         folder = QFileDialog.getExistingDirectory(self, "选择包含多个拍摄组的工作区", str(self.root))
         if folder:
             self.auto_learning.suspend()
-            self.root = Path(folder).resolve(); self.store = Store(self.runtime.database(self.root))
-            self.collections = Collections(self.store, self.root)
-            self.save_setting("workspace", str(self.root)); self.load_albums()
+            root=Path(folder).resolve()
+            from .portability import open_workspace
+            try:store=open_workspace(self.runtime,root)
+            except (OSError,ValueError) as error:
+                self.auto_learning.resume();self.show_error(error);return
+            self.save_setting("workspace", str(root));self.load_albums({**self.current_context(),'store':store,'root':root})
             self.auto_learning.dirty=True; self.auto_learning.resume()
+        if self.thread is not None:self.auto_learning.suspend()
 
-    def select_album(self, album):
-        self.album = album; self.page = 0; self.quality_page = 0
+    def relocate_workspace(self):
+        if self.thread is not None or self.saving_decisions or self.previews or self.read_context:
+            self.show_error('请等待任务结束并关闭预览窗口，再重新定位图库。')
+            return
+        from .workspace_choice import select_relocation
+        from .portability import open_workspace
+        self.remember_work_position();self.flush_work_position()
+        self.settings_writer.pool.submit(lambda: None).result()
+        self.auto_learning.suspend()
+        try:
+            root=select_relocation(self,self.runtime,self.root)
+            if root is None:return
+            store=open_workspace(self.runtime,root)
+            self.save_setting('workspace',str(root))
+            self.load_albums({**self.current_context(),'store':store,'root':root})
+            self.auto_learning.dirty=True
+        except (OSError,ValueError) as error:
+            self.show_error(error)
+        finally:
+            self.auto_learning.resume()
+
+    def select_album(self,album,context=None):
+        self.remember_work_position()
+        self.pending_queue_ids=None;self.deferred_results=False
+        self.new_results_button.hide()
         if album:
             self.save_setting("last_album", album)
-        self.refresh()
+        self.refresh(album=album,restore=True,context=context)
 
-    def refresh(self):
+    def refresh(self,*,album=None,restore=None,context=None):
+        context=context or self.read_context or self.current_context()
+        album=context['album'] if album is None else album
+        restore=context.get('restore',False) if restore is None else restore
+        same=self.context_matches({**context,'album':album})
+        context={**context,'album':album,'restore':restore,
+                 'position':self.capture_view_position() if same else None,'task':self.last_photo_task}
+        if self.asynchronous and not self.context_matches(context):
+            self.status.setText(f'正在读取{album or "工作区"}')
+        self.library_loader.submit(context,asynchronous=self.asynchronous,
+                                   emit=self.read_ready.emit,finish=self.finish_refresh)
+
+    @Slot(object,object,object)
+    def finish_refresh(self,context,result,error):
+        if self.closing or not self.library_loader.accept(context):return
+        if error:self.show_error(error);return
+        self.store,self.root=context['store'],context['root'];self.collections=Collections(self.store,self.root)
+        position=context['position'];self.album=context['album']
+        if not (position and self.pending_queue_ids is not None):self.pending_queue_ids=None
+        self.assets,self.asset_by_id,review,report=result
+        for asset in self.assets:
+            if asset['id'] in self.library_loader.changes:asset['decision']=self.library_loader.changes[asset['id']]
+        self.selected_keys={a['logical_key'] for a in self.assets if a['role']=='selected_jpeg'}
+        self.dirty={0,2,3,4,5};self.restoring=True
+        try:self.refresh_review(review);self.refresh_quality(report)
+        finally:self.restoring=False
         if not self.album:
-            return
-        self.assets = self.store.assets(self.album)
-        self.asset_by_id = {a["id"]: a for a in self.assets}
-        self.refresh_summary()
-        self.refresh_gallery(); self.refresh_review(); self.refresh_sets(); self.refresh_journal(); self.refresh_learning(); self.refresh_quality()
+            self.refresh_gallery();self.refresh_sets();self.refresh_quality_grid()
+            if self.file_panels:self.refresh_journal()
+        if context['restore']:self.restore_work_position()
+        else:self.refresh_page(self.tabs.currentIndex())
+        if self.settings_dialog.isVisible():self.refresh_page(4)
+        self.deferred_results=False;self.new_results_button.hide()
+        if position and self.context_matches(position['context']):
+            old=position['group'];candidate=position['grids']['compare']['current']
+            if old and self.group_data:
+                members=set(group_members(old))
+                target=max(range(len(self.group_data)),key=lambda row:(candidate in group_members(self.group_data[row]),
+                    len(members.intersection(group_members(self.group_data[row]))),self.group_data[row]['id']==old['id']))
+                if self.group_list.currentRow()!=target:self.group_list.setCurrentRow(target)
+            self.restore_view_position(position)
+            self._view_refresh_serial=getattr(self,'_view_refresh_serial',0)+1;serial=self._view_refresh_serial
+            QTimer.singleShot(0,lambda:self.restore_view_position(position) if serial==self._view_refresh_serial and self.context_matches(position['context']) else None)
+        self.update_busy_controls(all_viewers=True)
+        self.load_visible_thumbnails()
+        if self.status.text()==f'正在读取{self.album or "工作区"}':self.status.clear()
+        self.loaded=True;self.update()
 
-    def refresh_summary(self):
-        photos = [a for a in self.assets if a["role"] == "ordinary_jpeg"]
-        protected = sum(a["protected"] for a in photos)
-        deletions = sum(a["decision"] == "delete" for a in photos)
-        self.summary.setText(f"{self.album}   |   普通 JPG {len(photos)} 张 · 保护 {protected} 张 · 待删 {deletions} 张 · 已登记文件 {len(self.assets)} 个")
+    def paintEvent(self,event):
+        super().paintEvent(event)
+        if self.loaded and not self.first_paint:
+            self.first_paint=True;QTimer.singleShot(0,self,self.ready.emit)
+
+    def refresh_page(self,index):
+        if self.restoring or not self.album or index not in self.dirty:return
+        callbacks={0:self.refresh_gallery,2:self.refresh_journal,3:self.refresh_sets,4:self.refresh_learning,5:self.refresh_quality_grid}
+        if index==2 and self.file_navigation.currentRow()!=2:return
+        self.dirty.discard(index);callbacks[index]()
 
     def decisions_changed(self, decisions, source='manual'):
-        """Update state labels in place. No image reads or rebuilding other tabs."""
-        self.auto_learning.changed(len(decisions),source)
-        for aid, decision in decisions.items():
-            if aid in self.asset_by_id:
-                self.asset_by_id[aid]["decision"] = decision
-                if aid in self.review_cards:
-                    self.review_cards[aid].update_state(self.asset_by_id[aid])
-        self.refresh_summary()
-        for row in {r for aid in decisions for r in self.group_rows.get(aid, [])}:
-            self.group_list.item(row).setText(self.group_label(self.group_data[row]))
-        self.update_review_summary()
-        for row in range(self.gallery.count()):
-            item = self.gallery.item(row); aid = item.data(Qt.ItemDataRole.UserRole)
-            if aid in decisions:
-                item.setText(self.gallery_label(self.asset_by_id[aid]))
-        for row in range(self.quality_grid.count()):
-            item=self.quality_grid.item(row); aid=item.data(Qt.ItemDataRole.UserRole)
-            if aid in decisions: item.setText(self.quality_label(self.quality_entries[aid]))
-        if self.filter.currentText() == "待删 JPG":
-            self.gallery_dirty = True
-            if self.tabs.currentIndex() == 0 and not self.preview_open:
-                self.refresh_gallery()
+        if self.read_context and self.context_matches(self.read_context):self.library_loader.changes.update(decisions)
+        cached=self.photo_counts
+        if cached and cached[1] is self.asset_by_id:
+            ids,counts=cached[-2:]
+            for aid,new in decisions.items():
+                asset=self.asset_by_id.get(aid)
+                if asset and aid in ids:
+                    counts[self.photo_bucket(asset,asset['decision'])]-=1
+                    counts[self.photo_bucket(asset,new)]+=1
+        if source!='refresh':self.secondary_resolved_ids.update(decisions)
+        if source!='refresh':self.auto_learning.changed(len(decisions),source)
+        if self.settings_dialog.isVisible():self.learning_refresh_timer.start()
+        counts=self.workspace_counts
+        for aid,state in decisions.items():
+            asset=self.asset_by_id.get(aid)
+            if asset:
+                asset['decision']=state
+                if counts and counts['sources'][0] is self.assets and asset['role']=='ordinary_jpeg':
+                    if state=='delete':counts['pending'].add(aid)
+                    else:counts['pending'].discard(aid)
+                if aid in self.review_cards:self.review_cards[aid].update_state(asset)
+        self.group_list.update_rows({row for aid in decisions for row in self.group_rows.get(aid,[])},self.asset_by_id)
+        for aid in decisions:
+            item=self.gallery_items.get(aid)
+            if item is not None:item.setText(self.gallery_label(self.asset_by_id[aid]))
+            item=self.quality_items.get(aid)
+            if item is not None:item.setText(self.quality_label(self.quality_entries[aid]))
+        self.update_review_summary();self.update_workspace_counts()
+        if self.filter.currentText()=='待删 JPG' and self.tabs.currentIndex()!=0:self.gallery_dirty=True
+        self.synchronize_open_viewers()
 
-    def tab_changed(self, index):
-        self.thumbnail_loader.cancel(self.gallery_thumb_owner); self.thumbnail_loader.cancel(self.set_thumb_owner)
-        self.thumbnail_loader.cancel(self.quality_thumb_owner)
-        if index == 0 and self.gallery_dirty: self.refresh_gallery()
-        if index == 4: self.refresh_learning()
-        QTimer.singleShot(0, self.load_visible_thumbnails)
+    def tab_changed(self,index):
+        if index==0 and self.gallery_dirty:
+            self.pending_queue_ids=None;self.dirty.add(0)
+        self.refresh_page(index)
+        self.load_visible_thumbnails()
 
     def load_visible_thumbnails(self):
-        if self.thread is not None: return
-        for grid, owner in ((self.gallery, self.gallery_thumb_owner), (self.set_grid, self.set_thumb_owner), (self.quality_grid,self.quality_thumb_owner)):
-            if not grid.isVisible(): continue
-            self.thumbnail_loader.cancel(owner)
-            for row in range(grid.count()):
-                item = grid.item(row); asset = self.asset_by_id.get(item.data(Qt.ItemDataRole.UserRole))
-                if asset:
-                    self.thumbnail_loader.request(self.runtime, self.root, asset, owner, lambda pix, item=item: item.setIcon(QIcon(pix)))
+        if self.restoring:return
+        self.relayout_thumbnail_grids()
+        for grid,owner in ((self.gallery,self.gallery_thumb_owner),(self.quality_grid,self.quality_thumb_owner),
+                           (self.set_grid,self.set_thumb_owner),(self.set_candidates,self.set_candidate_thumb_owner)):
+            entries=[]
+            rows=visible_rows(grid,margin=False) if grid.isVisible() else []
+            if rows:
+                cols=max(1,grid.viewport().width()//max(1,grid.gridSize().width()))
+                margin=range(max(0,rows[0]-cols),min(grid.count(),rows[-1]+cols+1))
+                visible=set(rows)
+                nearby=[row for row in margin if row not in visible]
+                for row in rows+nearby:
+                    item=grid.item(row)
+                    if not item.icon().isNull():continue
+                    asset=self.asset_by_id.get(item.data(Qt.ItemDataRole.UserRole))
+                    if asset:entries.append((asset,lambda pix,item=item:item.setIcon(QIcon(pix))))
+            self.thumbnail_loader.request_window(self.runtime,self.root,owner,entries)
+        if self.compare.isVisible():self.sync_review_cards(visible_rows(self.compare))
 
-    def apply_decisions(self, decisions, context, source='manual'):
+    def apply_decisions(self,decisions,context,source='manual'):
+        self.check_decision_locks(decisions)
         self.store.decide_many(decisions, context, source=source)
         self.decisions_changed(decisions,source)
 
-    def run_task(self, fn, callback=None):
-        if self.thread is not None:
-            self.show_error("已有任务运行，请等待完成或先取消。"); return
-        self.control = Control(); self.task_done = callback
-        self.pending_result = None
-        self.thread = QThread(self); self.worker = Worker(fn, self.control)
-        self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.run)
-        self.worker.progress.connect(self.task_progress)
-        self.worker.succeeded.connect(self.task_success)
-        self.worker.failed.connect(self.show_error)
-        self.worker.finished.connect(self.thread.quit)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.thread.finished.connect(self.task_finished)
-        self.set_busy(True); self.thread.start()
+    def submit_decisions(self, decisions, context, source='manual', done=None, target=None):
+        if not decisions: return
+        self.check_decision_locks(decisions,target)
+        self.submit_review(lambda: (decisions, context), source, done, ids=decisions,target=target)
 
-    def set_busy(self, busy):
-        if busy:
-            self.auto_learning.suspend()
-            self.thumbnail_loader.cancel(self.gallery_thumb_owner); self.thumbnail_loader.cancel(self.set_thumb_owner)
-            self.thumbnail_loader.cancel(self.quality_thumb_owner)
+    def check_decision_locks(self,decisions,target=None):
+        target=target or self.current_context()
+        assets=self.asset_by_id if self.context_matches(target) else {aid:target['store'].asset(aid) for aid in decisions}
+        locked=[aid for aid in decisions if assets.get(aid) and file_operation_locked(self,target['store'],target['root'],assets[aid])]
+        if locked:raise ValueError('这些照片正在执行文件操作，完成后可继续决定')
+
+    def submit_review(self, prepare, source, done=None, *, ids=(),target=None,persist=True):
+        target=target or self.current_context()
+        self.status.setText('正在保存照片状态…')
+        self.auto_learning.changed(source='adopt')
+        self.decisions.submit(target,prepare,source,done,ids=ids,persist=persist)
+
+    def clear_marks(self):
+        if not self.album:return
+        target=self.current_context()
+        ids=[a['id'] for a in self.assets if a['role'] in {'ordinary_jpeg','selected_jpeg','finished','extra_image'}]
+        self.check_decision_locks(ids)
+        buttons=QMessageBox.StandardButton
+        if QMessageBox.question(self,'清除标记',f'清除当前拍摄组全部{len(ids)}张照片的保留和待删决定？\n精选保护保留。',buttons.Yes|buttons.Cancel,buttons.Cancel)!=buttons.Yes:return
+        def done(error):
+            self.status.setText(f"{target['album']}标记未清除　{error}" if error else f"已清除{target['album']}的保留和待删标记")
+        self.submit_review(lambda:(target['store'].clear_marks(target['album']),'manual'),'refresh',done,ids=ids,target=target,persist=False)
+
+    def finish_decisions(self,key,result,error):
+        decisions, source, done, ids = result
+        self.decisions.settle(key,ids)
+        if not error and self.read_context and key==(self.read_context['store'].path,self.read_context['album']):self.library_loader.changes.update(decisions)
+        if key == (self.store.path, self.album):
+            if not error and decisions: self.decisions_changed(decisions, source)
+            if error: self.status.setText('照片状态未保存　'+error)
+            elif self.saving_decisions[key]: self.status.setText('正在保存照片状态…')
+            elif decisions: self.status.setText('照片状态已保存')
+            else: self.status.setText('本组没有可采纳的有效建议')
+        elif not error and decisions:self.synchronize_open_viewers(key)
+        if done is not None: done(error)
+        if self.delete_after_save and self.delete_after_save[:2]==key:
+            if error:self.delete_after_save=None
+            elif not self.saving_decisions[key]:
+                _,_,context,scope=self.delete_after_save
+                self.delete_after_save=None
+                self.execute_delete(context,scope)
+
+    def run_task(self,fn,callback=None,*,kind=None,locked_ids=(),set_id=None,context=None):
+        context=dict(context or self.current_context())
+        name=getattr(callback,'__name__','')
+        kind=kind or {'scan_finished':'扫描并分析','quality_finished':'废片筛查'}.get(name,'重新分析')
+        context.update(kind=kind,locked_ids=set(locked_ids),set_id=set_id)
+        if self.context_matches(context):
+            context['locked_keys']={self.asset_by_id[aid]['logical_key'] for aid in context['locked_ids'] if aid in self.asset_by_id}
         else:
-            self.auto_learning.resume()
-            QTimer.singleShot(0, self.load_visible_thumbnails)
-        self.tabs.setEnabled(not busy); self.scan_button.setEnabled(not busy); self.analyze_button.setEnabled(not busy)
-        self.quality_button.setEnabled(not busy)
-        self.album_picker.setEnabled(not busy); self.workspace_button.setEnabled(not busy); self.strength.setEnabled(not busy)
-        self.pause_button.setEnabled(busy); self.cancel_button.setEnabled(busy)
+            context['locked_keys']=set()
+        request=(fn,callback,context)
+        state=self.tasks.submit(request)
+        if state=='full':
+            self.queue_label.setText('队列已满（4 项），请完成或取消后重试')
+            return False
+        if state=='queued':
+            if kind in SELECT_TASKS:
+                self.status.setText(f'{kind}　等待当前任务退出文件检查…')
+            self.queue_label.setText(f'排队 {len(self.task_queue)} 项')
+            if self.thread is None:self.start_next_request()
+        else:self.start_request(request)
+        return True
 
-    def task_progress(self, n, total, label):
-        self.progress.setValue(int(100 * n / max(total, 1))); self.status.setText(label)
+    def set_busy(self,busy):
+        if busy:self.auto_learning.suspend()
+        else:self.auto_learning.resume()
+        # Read work never disables the workspace or the photo decisions.
+        self.tabs.setEnabled(True);self.album_picker.setEnabled(True);self.workspace_button.setEnabled(True)
+        self.scan_button.setEnabled(True);self.analyze_button.setEnabled(True);self.quality_button.setEnabled(True);self.strength.setEnabled(True)
+        self.pause_button.setVisible(busy);self.cancel_button.setVisible(busy);self.progress.setVisible(busy)
+        self.pause_button.setEnabled(busy);self.cancel_button.setEnabled(busy)
+        self.update_busy_controls();QTimer.singleShot(0,self.load_visible_thumbnails)
 
+    @Slot(int,int,str)
+    def task_progress(self,n,total,label):
+        if self.tasks.restart_read:return
+        validating=label.startswith('执行前内容校验 ')
+        if validating:self.progress.setRange(0,0)
+        elif total>0:self.progress.setRange(0,100);self.progress.setValue(int(100*n/max(total,1)))
+        else:self.progress.setRange(0,0)
+        context=self.task_context or self.current_context()
+        count='' if validating else f'　{n}/{total}' if total>0 else '　总量待确定'
+        self.status.setText(f"{context['album']}　{context.get('kind','任务')}　{label}{count}")
+        self.status.setToolTip(self.status.text())
+
+    @Slot(object)
     def task_success(self, result):
-        self.pending_result = result
+        self.tasks.result = result
 
+    @Slot()
     def task_finished(self):
-        thread = self.thread; self.thread = None; self.worker = None; self.control = None
-        thread.deleteLater(); self.set_busy(False); self.pause_button.setText("暂停")
-        self.refresh()
-        result = getattr(self, "pending_result", None)
-        self.pending_result = None
-        callback, self.task_done = self.task_done, None
+        context,result,callback,restart=self.tasks.finish()
+        if restart:
+            self.start_next_request()
+            return
+        self.set_busy(False);self.pause_button.setText('暂停')
+        changes_files=context['kind'] in {'执行文件清单','恢复文件',*SELECT_TASKS}
         if result is not None:
-            if isinstance(result,dict) and ('analysis' in result or 'groups' in result or 'sensitivity' in result):
-                self.auto_learning.data_ready()
-            if callback:
-                self.safe(lambda: callback(result))
+            read=context['kind'] in READ_TASKS
+            same=self.context_matches(context,self.read_context)
+            if same and read:
+                self.refresh()
+            elif same and (changes_files or context.get('operation_key')):self.refresh()
+            if changes_files:
+                self.file_workflow.invalidate_album(context)
+            self.completion_context=context
+            if callback:self.safe(lambda:callback(result))
+            elif read:
+                self.status.setText(f"{context['album']}　分析完成，结果已自动更新" if not result.get('cancelled') else f"{context['album']}　已取消，完整旧结果保留")
             else:
-                self.status.setText(json.dumps(result, ensure_ascii=False))
+                message=result.get('message','') if isinstance(result,dict) else str(result)
+                if isinstance(result,dict) and 'done' in result:
+                    message=f"实际完成 {result['done']}/{result['total']} 个文件　{result['state']}"+('　'+result['error'] if result.get('error') else '')
+                self.status.setText(f"{context['album']}　{context['kind']}　{message}")
+            self.completion_context=None
+            if not self.status.text().startswith(str(context['album'])):self.status.setText(str(context['album'])+'　'+self.status.text())
+            if read:self.auto_learning.data_ready()
+        elif self.context_matches(context) and changes_files:self.refresh()
+        self.update_busy_controls()
+        if self.task_queue:QTimer.singleShot(0,self.start_next_request)
 
     def pause(self):
         if self.control:
@@ -300,23 +468,13 @@ class BaseWindow(QMainWindow):
                 self.control.pause.set(); self.pause_button.setText("继续")
 
     def cancel(self):
-        if self.control:
-            self.control.cancel.set(); self.control.pause.clear(); self.status.setText("正在等待当前文件完成，随后取消……")
+        if self.tasks.cancel():
+            self.status.setText("正在等待当前文件完成，随后取消……")
 
     def scan(self):
         album = self.album
         if album:
-            store, runtime, root, settings = self.store, self.runtime, self.root, dict(self.settings)
-            def work(progress, control):
-                result = Scanner(store, root).scan(root / album, progress, control.cancel, control)
-                if not result["complete"]:
-                    return {**result, "cancelled": control.cancel.is_set()}
-                if not control.checkpoint():
-                    return {**result, "cancelled": True}
-                progress(0, 1, "扫描完成，正在开始分析…")
-                from .analysis import analyze
-                result["analysis"] = analyze(store, runtime, root, album, settings, progress, control)
-                return result
+            work=scan_job(self.current_context(),dict(self.settings),lambda *args: Scanner(*args))
             self.run_task(work, self.scan_finished)
 
     def scan_finished(self, result):
@@ -326,7 +484,7 @@ class BaseWindow(QMainWindow):
                 self.status.setText("已取消分析，已完成的缓存会保留。")
             else:
                 self.progress.setValue(100)
-                text = f"扫描并分析完成 · 重复候选 {analysis['candidates']} 张（精简复核）· 疑似废片 {analysis.get('quality_candidates',0)} 张（废片筛查）· 复用缓存 {analysis['cached']} 张。"
+                text = f"扫描并分析完成　重复候选{analysis['candidates']}张　疑似废片{analysis.get('quality_candidates',0)}张　复用缓存{analysis['cached']}张"
                 if analysis.get("failures"): text += f" 读取失败 {len(analysis['failures'])} 张。"
                 self.status.setText(text)
         elif result.get("cancelled"):
@@ -338,75 +496,39 @@ class BaseWindow(QMainWindow):
     def start_analysis(self):
         album = self.album
         if album:
-            settings = dict(self.settings)
-            store, runtime, root = self.store, self.runtime, self.root
-            def work(progress, control):
-                from .analysis import analyze
-                return analyze(store, runtime, root, album, settings, progress, control)
+            work=analysis_job(self.current_context(),dict(self.settings))
             self.run_task(work)
 
-    def icon(self, asset):
-        key = (str(self.root), str(thumbnail_path(self.runtime, asset)), 320, 220)
-        pix = THUMBNAILS.get(key)
-        return QIcon(pix) if pix is not None else QIcon()
-
-    def build_gallery(self):
-        pane = QWidget(); layout = QVBoxLayout(pane); bar = QHBoxLayout()
-        self.filter = QComboBox(); self.filter.addItems(["普通 JPG", "待删 JPG", "受保护图片", "精选", "成片", "全部图片"])
-        self.filter.currentTextChanged.connect(lambda: self.reset_page()); bar.addWidget(self.filter)
-        button("保留", lambda: self.gallery_decide("keep"), bar)
-        button("标记待删", lambda: self.gallery_decide("delete"), bar)
-        button("撤销决定", lambda: self.gallery_decide("pending"), bar)
-        button("加入当前图集并锁定", self.add_to_set, bar)
-        button("关联原片", self.link_source, bar)
-        bar.addStretch(); layout.addLayout(bar)
-        self.gallery = QListWidget(); self.gallery.setViewMode(QListWidget.ViewMode.IconMode)
-        self.gallery.setIconSize(QSize(230, 153)); self.gallery.setGridSize(QSize(260, 220))
-        self.gallery.setResizeMode(QListWidget.ResizeMode.Adjust); self.gallery.setMovement(QListWidget.Movement.Static)
-        self.gallery.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.gallery.itemDoubleClicked.connect(self.preview); layout.addWidget(self.gallery, 1)
-        foot = QHBoxLayout(); button("上一页", lambda: self.change_page(-1), foot)
-        self.page_label = QLabel(); foot.addWidget(self.page_label); button("下一页", lambda: self.change_page(1), foot)
-        foot.addStretch(); layout.addLayout(foot); self.tabs.addTab(pane, "图库")
-
-    def reset_page(self):
-        self.page = 0; self.refresh_gallery()
-
-    def change_page(self, amount):
-        self.page = max(0, self.page + amount); self.refresh_gallery()
-
     def gallery_assets(self):
-        mode = self.filter.currentText()
-        pictures = [a for a in self.assets if a["role"] in {"ordinary_jpeg", "selected_jpeg", "finished", "extra_image"}]
-        if mode == "普通 JPG": return [a for a in pictures if a["role"] == "ordinary_jpeg"]
-        if mode == "待删 JPG": return [a for a in pictures if a["decision"] == "delete"]
-        if mode == "受保护图片": return [a for a in pictures if a["protected"]]
-        if mode == "精选": return [a for a in pictures if a["role"] == "selected_jpeg"]
-        if mode == "成片": return [a for a in pictures if a["role"] == "finished"]
-        return pictures
+        assets,self.pending_queue_ids=gallery_projection(
+            self.filter.currentText(),self.assets,self.asset_by_id,self.pending_queue_ids)
+        return assets
 
     def refresh_gallery(self):
-        self.thumbnail_loader.cancel(self.gallery_thumb_owner)
-        self.gallery_dirty = False
-        self.gallery.clear(); assets = self.gallery_assets(); size = self.settings["page_size"]
-        pages = max(1, (len(assets) + size - 1) // size); self.page = min(self.page, pages - 1)
-        used = {r["logical_key"]: r["name"] for r in self.store.rows("SELECT i.logical_key,s.name FROM set_items i JOIN photo_sets s ON s.id=i.set_id")}
-        self.used_in_sets = used
-        for a in assets[self.page*size:(self.page+1)*size]:
-            item = QListWidgetItem(self.icon(a), self.gallery_label(a)); item.setData(Qt.ItemDataRole.UserRole, a["id"]); item.setToolTip(a["path"])
-            self.gallery.addItem(item)
-        self.page_label.setText(f"第 {self.page+1}/{pages} 页 · {len(assets)} 张 · 双击看大图，左右键连续翻看")
-        self.load_visible_thumbnails()
+        self.dirty.discard(0)
+        self.thumbnail_loader.cancel(self.gallery_thumb_owner);self.gallery.blockSignals(True);self.gallery.clear();self.gallery_dirty=False
+        assets=self.gallery_assets()
+        self.gallery_items={}
+        self.used_in_sets={r['logical_key']:r['name'] for r in self.collections.membership_names()}
+        for asset in assets:
+            item=QListWidgetItem(self.gallery_label(asset));item.setData(Qt.ItemDataRole.UserRole,asset['id']);item.setToolTip(asset['path']);self.gallery.addItem(item)
+            self.gallery_items[asset['id']]=item
+        self.gallery.blockSignals(False)
+        if self.gallery_id not in self.gallery_items:self.gallery_id=next(iter(self.gallery_items),None)
+        self.update_gallery_selection();self.load_visible_thumbnails()
+        self.update_native_header()
 
-    def gallery_label(self, a):
-        label = ("[保护] " if a["protected"] else "") + Path(a["path"]).name + "\n" + ROLES[a["role"]] + " · " + DECISIONS[a["decision"]]
-        if a["logical_key"] in self.used_in_sets: label += "\n" + self.used_in_sets[a["logical_key"]]
-        return label
+    def gallery_label(self,asset):
+        label = ("[保护] " if asset["protected"] else "") + Path(asset["path"]).name + "\n" + ROLES[asset["role"]] + "　" + DECISIONS[asset["decision"]]
+        if asset["logical_key"] in self.used_in_sets: label += "\n" + self.used_in_sets[asset["logical_key"]]
+        text=label
+        if self.filter.currentText()=='待删 JPG' and asset['decision']!='delete':text+='\n本轮已救回' if asset['decision']=='keep' else '\n本轮已撤销'
+        return text
 
     def gallery_decide(self, decision):
         ids = [i.data(Qt.ItemDataRole.UserRole) for i in self.gallery.selectedItems()]
         if ids:
-            self.safe(lambda: self.apply_decisions(dict.fromkeys(ids, decision), "manual"))
+            self.safe(lambda: self.submit_decisions(dict.fromkeys(ids, decision), "manual"))
 
     def preview(self, item):
         aid = item.data(Qt.ItemDataRole.UserRole)
@@ -416,22 +538,33 @@ class BaseWindow(QMainWindow):
         else:
             self.open_preview(aid, [a["id"] for a in self.gallery_assets()])
 
-    def open_preview(self, aid, ids, context="manual", editable_ids=None):
+    def open_preview(self,aid,ids,context='manual',editable_ids=None):
+        grid={0:self.gallery,1:self.compare,5:self.quality_grid}.get(self.tabs.currentIndex())
+        target=self.current_context();item=grid.currentItem() if grid else None
+        anchor=(item,item.data(Qt.ItemDataRole.UserRole) if item else None,(self.current_group() or {}).get('id'))
         dialog = PhotoPreviewDialog(self.store, self.runtime, self.root, ids, aid,
                                     context=context, editable_ids=editable_ids, parent=self)
+        dialog.decision_submit = lambda decisions,context,**kwargs:self.submit_decisions(decisions,context,target=target,**kwargs)
         if editable_ids is None:
             dialog.review_scope={0:'gallery',1:'similar',5:'quality'}.get(self.tabs.currentIndex())
             dialog.review_filter=self.filter.currentText()
-        dialog.decisionChanged.connect(lambda aid, decision: self.decisions_changed({aid: decision}))
-        self.preview_open = True
-        try:
-            dialog.exec()
-        finally:
-            current=dialog.current_id
-            self.preview_open = False; dialog.deleteLater()
+        offset=len(self.previews)%5*24
+        dialog.move(dialog.pos().x()+offset,dialog.pos().y()+offset)
+        self.previews.add(dialog)
+        dialog.finished.connect(lambda:self.finish_preview(dialog,grid,target,anchor))
+        dialog.show();dialog.raise_();dialog.activateWindow()
+        return dialog
+
+    def finish_preview(self,dialog,grid,target,anchor):
+        current=dialog.current_id
+        self.previews.discard(dialog);dialog.deleteLater()
         if self.gallery_dirty and self.tabs.currentIndex() == 0:
             self.refresh_gallery()
-        return current
+        if grid and isinstance(current,int) and self.context_matches(target) and grid.currentItem() is anchor[0] and (anchor[0] is None or anchor[0].data(Qt.ItemDataRole.UserRole)==anchor[1]) and (grid is not self.compare or (self.current_group() or {}).get('id')==anchor[2]):
+            names={self.gallery:'gallery_items',self.compare:'review_items',self.quality_grid:'quality_items'}
+            item=getattr(self,names[grid],{}).get(current)
+            if item is not None:
+                grid.setCurrentItem(item);grid.scrollToItem(item);self.load_visible_thumbnails()
 
     def open_review_preview(self, aid):
         g = self.current_group()
@@ -451,112 +584,77 @@ class BaseWindow(QMainWindow):
             source = sources[choices.index(text)]
             self.safe(lambda: self.store.alias(a["id"], source["id"])); self.scan()
 
-    def build_review(self):
-        pane = QWidget(); layout = QVBoxLayout(pane)
-        note = QLabel("滚动浏览本组缩略图，双击看大图；大图内左右键切图，K 保留 / D 待删 / U 撤销。标记只记状态。"); note.setWordWrap(True); layout.addWidget(note)
-        split = QSplitter(); self.group_list = QListWidget(); self.group_list.currentRowChanged.connect(self.select_group); split.addWidget(self.group_list)
-        right = QWidget(); inner = QVBoxLayout(right); self.compare = QListWidget()
-        self.compare.setViewMode(QListWidget.ViewMode.IconMode); self.compare.setGridSize(QSize(350, 385))
-        self.compare.setResizeMode(QListWidget.ResizeMode.Adjust); self.compare.setMovement(QListWidget.Movement.Static)
-        self.compare.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.compare.itemDoubleClicked.connect(lambda item: self.open_review_preview(item.data(Qt.ItemDataRole.UserRole)))
-        inner.addWidget(self.compare)
-        self.review_summary = QLabel(); self.review_summary.setWordWrap(True); inner.addWidget(self.review_summary)
-        self.review_cards = {}
-        actions = QHBoxLayout(); self.adopt_button = button("仅给未决定项采用建议", self.accept_group, actions)
-        button("选中照片留下", lambda: self.review_decide("keep"), actions)
-        button("选中照片待删", lambda: self.review_decide("delete"), actions)
-        button("整组保留", self.keep_group, actions); inner.addLayout(actions)
-        pages=QHBoxLayout(); button('上一页',lambda:self.change_review_page(-1),pages)
-        self.review_page_label=QLabel(); pages.addWidget(self.review_page_label)
-        button('下一页',lambda:self.change_review_page(1),pages); pages.addStretch(); inner.addLayout(pages)
-        split.addWidget(right); split.setSizes([240, 1000]); layout.addWidget(split, 1)
-        self.tabs.addTab(pane, "精简复核")
-
-    def refresh_review(self):
-        previous = self.group_list.currentRow(); self.group_list.blockSignals(True); self.group_list.clear()
-        self.group_data=[]
-        for group in self.store.groups(self.album):
-            if group.get('kind')=='quality':continue
-            members=[aid for aid in group_members(group) if aid in self.asset_by_id]
-            if len(members)<2:continue
-            # Prune presentation only; never invent a replacement AI reference.
-            self.group_data.append({**group,'members':members,'candidates':[m for m in group['candidates'] if m['id'] in self.asset_by_id],
-                'keeps':[aid for aid in group_references(group) if aid in self.asset_by_id]})
-        self.group_rows = {}
-        for row, g in enumerate(self.group_data):
-            self.group_list.addItem(self.group_label(g))
-            for aid in group_members(g):
-                self.group_rows.setdefault(aid, []).append(row)
+    def refresh_review(self,review=None,*,anchor_group=None,anchor_photo=None):
+        groups,analysis,stamps=review or read_review(self.store,self.album)
+        self.analysis_report_ready=analysis is not None
+        if anchor_group is None:
+            current = self.current_group()
+            anchor_group = current['id'] if current else None
+            item = self.compare.currentItem()
+            anchor_photo = item.data(Qt.ItemDataRole.UserRole) if item else None
+        previous = self.group_list.currentRow(); self.group_list.blockSignals(True)
+        self.group_data,self.group_rows=review_projection(groups,self.asset_by_id)
+        self.group_list.set_groups(self.group_data,self.asset_by_id)
         self.group_list.blockSignals(False)
+        self.compare.setMinimumWidth(560 if self.group_data else 444)
         if self.group_data:
-            self.group_list.setCurrentRow(max(0, min(previous, len(self.group_data)-1)))
+            self.group_list.setCurrentRow(review_anchor(self.group_data,previous,anchor_group,anchor_photo))
         else:
-            self.compare.clear(); self.review_cards = {}; self.review_summary.setText("当前没有重复构图建议。模糊、疑似虚焦等问题请到“废片筛查”查看。")
-            self.review_page_label.setText('')
+            for aid in list(self.review_cards):self.release_review_card(aid)
+            self.compare.clear();self.review_items={};self.review_candidate=None
             self.adopt_button.setEnabled(False)
-
-    def group_label(self, g):
-        keep = self.asset_by_id.get(g["keep"])
-        members = [self.asset_by_id.get(i) for i in group_members(g)]
-        done = sum(a is not None and a["decision"] != "pending" for a in members)
-        title='疑似技术问题 · 逐张确认' if g.get('kind')=='quality' else (Path(keep['path']).name if keep else '照片已移出')
-        refs=len(group_references(g))
-        progress='高强度二次筛查' if g.get('screening_mode') else f'已决定 {done}/{len(members)}'
-        return f"{title}\n同组 {len(members)} · 候选 {len(g['candidates'])} · 参照 {refs}\n{progress}"
+        self.review_screening_mode=(analysis or {}).get('screening_mode')
+        secondary_groups=[g for g in self.group_data if g.get('screening_mode')==SECONDARY]
+        self.secondary_resolved_ids=set()
+        if secondary_groups:
+            if self.library_loader.changes:stamps=self.store.review_stamps(self.album)
+            if not self.review_screening_mode:self.review_screening_mode=SECONDARY
+            self.secondary_resolved_ids={int(aid) for group in secondary_groups for aid,baseline in group.get('review_stamps',{}).items() if baseline!=stamps.get(aid)}
+        self.update_review_summary()
 
     def current_group(self):
         index = self.group_list.currentRow()
         return self.group_data[index] if 0 <= index < len(self.group_data) else None
 
     def select_group(self, index):
-        self.review_page=0; self.render_review_page()
-
-    def change_review_page(self,amount):
-        self.review_page=max(0,self.review_page+amount); self.render_review_page()
+        self.review_candidate=None
+        self.render_review_page()
+        self.update_native_header()
 
     def render_review_page(self):
-        self.compare.clear(); self.review_cards = {}; g = self.current_group()
-        if not g: return
-        members=group_members(g); refs=set(group_references(g)); suggestions={m['id']:m for m in g['candidates']}
-        size=24; pages=max(1,(len(members)+size-1)//size); self.review_page=min(self.review_page,pages-1)
-        self.review_page_label.setText(f'组内第 {self.review_page+1}/{pages} 页 · {len(members)} 张 · 大图可连续翻看整组')
-        for aid in members[self.review_page*size:(self.review_page+1)*size]:
-            m=suggestions.get(aid,{'id':aid})
-            a = self.asset_by_id.get(m["id"])
-            if not a or not a["present"]: continue
-            if g.get('kind')=='quality':
-                detail='；'.join(m['issues'])+' · 请看大图确认'
-            elif aid in refs:
-                detail="建议保留 / 比较参照"
-            elif aid not in suggestions:
-                detail='由你决定 / 未生成自动删减建议'
-            else:
-                evidence=m.get('evidence',{})
-                if evidence.get('method')=='sift':
-                    detail=f"建议删减 · 构图重合 {evidence['overlap']:.0%} · 匹配点 {evidence['inliers']}"
-                elif evidence.get('method')=='exact': detail='建议删减 · 文件内容完全相同'
-                else: detail=f"建议删减 · pHash {m['phash_distance']} · dHash {m['dhash_distance']}"
-                reference=self.asset_by_id.get(m.get('reference',g['keep']))
-                if reference: detail+=' · 对照 '+Path(reference['path']).name
-                if m.get('quality_note'): detail+=' · '+m['quality_note']
-            item = QListWidgetItem(); item.setSizeHint(QSize(330, 365)); item.setData(Qt.ItemDataRole.UserRole, a["id"])
-            self.compare.addItem(item)
-            card = PhotoCard(a, self.runtime, self.root, detail)
-            card.previewRequested.connect(self.open_review_preview); card.decisionRequested.connect(self.review_photo_decide)
-            self.review_cards[a["id"]] = card; self.compare.setItemWidget(item, card)
-        self.update_review_summary()
+        group=self.current_group()
+        members=[aid for aid in group_members(group) if aid in self.asset_by_id and self.asset_by_id[aid]['present']] if group else []
+        for aid in list(self.review_cards):
+            if self.compare.row(self.review_items[aid])>=len(members):self.release_review_card(aid)
+        cards={self.compare.row(self.review_items[aid]):card for aid,card in self.review_cards.items()}
+        self.compare.blockSignals(True);self.compare.clearSelection();self.review_cards={};self.review_items={};self.review_hints={}
+        if not group:self.compare.clear();self.compare.blockSignals(False);return
+        if self.review_candidate not in members:
+            self.review_candidate=next((aid for aid in members if aid!=group['keep']),None)
+        suggestions={m['id']:m for m in group['candidates']};refs=set(group_references(group))
+        for row,aid in enumerate(members):
+            asset=self.asset_by_id.get(aid)
+            member=suggestions.get(aid);detail='比较参照' if aid in refs else '未生成建议'
+            if member and aid not in refs:
+                reference=self.asset_by_id.get(member.get('reference',group['keep']))
+                detail='建议精简，对照'+(Path(reference['path']).name if reference else '参照已移出')
+                evidence=member.get('evidence',{})
+                if evidence.get('method')=='sift':detail+=f"，重合{evidence['overlap']:.0%}"
+                if member.get('quality_note'):detail+='，'+member['quality_note']
+            self.review_hints[aid]=detail
+            item=self.compare.item(row)
+            if item is None:item=QListWidgetItem();self.compare.addItem(item)
+            item.setData(Qt.ItemDataRole.UserRole,aid);item.setToolTip(asset['path'])
+            self.review_items[aid]=item
+            if row in cards:
+                card=cards[row];card.bind(asset,self.runtime,self.root,detail);self.review_cards[aid]=card
+        while self.compare.count()>len(members):self.compare.takeItem(self.compare.count()-1)
+        self.compare.blockSignals(False)
+        self.update_review_summary();self.load_visible_thumbnails()
 
     def update_review_summary(self):
         g = self.current_group()
         if not g: return
-        states = {"pending": 0, "keep": 0, "delete": 0}
-        for aid in group_members(g):
-            a = self.asset_by_id.get(aid)
-            if a: states[a["decision"]] += 1
-        note='技术问题只有提示，请逐张确认删留。' if g.get('kind')=='quality' else '你的单张决定会保留，不被批量建议覆盖。'
-        if len(group_references(g))>1: note+=f" 本组有 {len(group_references(g))} 张保留参照，各候选按标出的对照图给出建议。"
-        self.review_summary.setText(f"本组：保留 {states['keep']} · 待删 {states['delete']} · 未决定 {states['pending']}。"+note)
         valid_refs={aid for aid in group_references(g) if self.asset_by_id.get(aid) and self.asset_by_id[aid]['decision']!='delete'}
         secondary=g.get('screening_mode')=='secondary-v1'
         actionable=False if secondary else any(self.asset_by_id[aid]['decision']=='pending' for aid in valid_refs)
@@ -569,83 +667,36 @@ class BaseWindow(QMainWindow):
         self.adopt_button.setToolTip('只给未决定项采用建议；每张候选必须有仍保留的直接参照。参照已待删的候选需逐张决定。')
 
     def accept_group(self):
-        g = self.current_group()
-        if not g: return
-        def action():
-            if g.get('kind')=='quality': raise ValueError('技术问题请逐张确认删留。')
-            valid_refs={aid for aid in group_references(g) if self.asset_by_id.get(aid) and self.asset_by_id[aid]['decision']!='delete'}
-            if not valid_refs:
-                raise ValueError("参照已被你标为待删，请逐张决定其余照片。")
-            decisions = {}
-            for aid in valid_refs:
-                a = self.asset_by_id.get(aid)
-                if a and a["present"] and a["decision"] == "pending":
-                    decisions[aid] = 'keep'
-            for member in g['candidates']:
-                aid=member['id']; a=self.asset_by_id.get(aid)
-                if a and a['present'] and a['decision']=='pending' and member.get('reference',g['keep']) in valid_refs:
-                    decisions[aid]='keep' if a['protected'] else 'delete'
-            self.apply_decisions(decisions, decision_contexts(g,decisions), source='adopt')
-        self.safe(action)
+        group=self.current_group()
+        if not group or group.get('kind')=='quality':return
+        store,root,album=self.store,self.root,self.album
+        try:self.check_decision_locks(group_members(group))
+        except ValueError as exc:self.show_error(exc);return
+        prepare=lambda: adoption_decisions(store,root,album,group)
+        self.submit_review(prepare,'adopt',ids=group_members(group))
 
     def review_photo_decide(self, aid, decision):
         g = self.current_group()
         if g:
-            self.safe(lambda: self.apply_decisions({aid: decision}, member_context(g,aid)))
+            self.safe(lambda: self.submit_decisions({aid: decision}, member_context(g,aid)))
 
-    def review_decide(self, decision):
+    def review_decide(self,state):
         g = self.current_group()
         if g:
             ids = [i.data(Qt.ItemDataRole.UserRole) for i in self.compare.selectedItems()]
-            self.safe(lambda: self.apply_decisions(dict.fromkeys(ids, decision), decision_contexts(g,ids)))
+            self.safe(lambda: self.submit_decisions(dict.fromkeys(ids, state), decision_contexts(g,ids)))
 
     def keep_group(self):
         g = self.current_group()
         if g:
             ids = group_members(g)
-            self.safe(lambda: self.apply_decisions(dict.fromkeys(ids, "keep"), decision_contexts(g,ids)))
-
-    def build_quality(self):
-        self.quality_pane=QWidget(); layout=QVBoxLayout(self.quality_pane)
-        note=QLabel('独立检查每张普通 JPG 的模糊、疑似虚焦和严重曝光异常，不要求有重复图。精选及对应原片受保护。双击看大图，左右键连续翻看；K 保留 / D 待删 / U 撤销。')
-        note.setWordWrap(True); layout.addWidget(note)
-        bar=QHBoxLayout(); bar.addWidget(QLabel('筛查敏感度'))
-        self.quality_sensitivity=QComboBox(); self.quality_sensitivity.addItems(['仅明显问题','标准','多找可疑'])
-        self.quality_sensitivity.setCurrentIndex(1)
-        self.quality_sensitivity.setCurrentText(self.settings.get('quality_sensitivity','标准'))
-        self.quality_sensitivity.setToolTip('提高敏感度会找出更多偏软照片，也可能包含正常的浅景深或柔焦照片。调整后点击开始筛查。')
-        bar.addWidget(self.quality_sensitivity)
-        button('开始筛查',self.start_quality,bar)
-        self.quality_filter=QComboBox(); self.quality_filter.addItems(['全部候选','仅明显问题','仅可疑问题'])
-        self.quality_filter.currentTextChanged.connect(self.reset_quality_page); bar.addWidget(self.quality_filter)
-        bar.addStretch(); layout.addLayout(bar)
-        self.quality_summary=QLabel(); self.quality_summary.setWordWrap(True); layout.addWidget(self.quality_summary)
-        self.quality_grid=QListWidget(); self.quality_grid.setViewMode(QListWidget.ViewMode.IconMode)
-        self.quality_grid.setIconSize(QSize(230,153)); self.quality_grid.setGridSize(QSize(285,250))
-        self.quality_grid.setResizeMode(QListWidget.ResizeMode.Adjust); self.quality_grid.setMovement(QListWidget.Movement.Static)
-        self.quality_grid.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.quality_grid.itemDoubleClicked.connect(self.quality_preview); layout.addWidget(self.quality_grid,1)
-        actions=QHBoxLayout()
-        button('选中保留',lambda:self.quality_decide('keep'),actions)
-        button('选中待删',lambda:self.quality_decide('delete'),actions)
-        button('撤销决定',lambda:self.quality_decide('pending'),actions)
-        actions.addStretch(); layout.addLayout(actions)
-        foot=QHBoxLayout(); button('上一页',lambda:self.change_quality_page(-1),foot)
-        self.quality_page_label=QLabel(); foot.addWidget(self.quality_page_label)
-        button('下一页',lambda:self.change_quality_page(1),foot); foot.addStretch(); layout.addLayout(foot)
-        self.quality_sensitivity.currentTextChanged.connect(lambda value:self.save_setting('quality_sensitivity',value))
-        self.tabs.addTab(self.quality_pane,'废片筛查')
+            self.safe(lambda: self.submit_decisions(dict.fromkeys(ids, "keep"), decision_contexts(g,ids)))
 
     def start_quality(self):
+        self.workspaces.setCurrentIndex(0);self.photo_navigation.setCurrentRow(2)
         if not self.album: return
         self.tabs.setCurrentWidget(self.quality_pane)
-        store,runtime,root,album,settings=self.store,self.runtime,self.root,self.album,dict(self.settings)
-        def work(progress,control):
-            scanned=Scanner(store,root).scan(root/album,progress,control.cancel,control)
-            if not scanned['complete']: return {**scanned,'cancelled':control.cancel.is_set()}
-            if not control.checkpoint(): return {'cancelled':True}
-            from .quality import screen_quality
-            return screen_quality(store,runtime,root,album,settings,progress,control)
+        work=quality_job(self.current_context(),dict(self.settings),lambda *args: Scanner(*args))
         self.run_task(work,self.quality_finished)
 
     def quality_finished(self,result):
@@ -655,225 +706,222 @@ class BaseWindow(QMainWindow):
             self.status.setText('扫描未完整完成，未开始废片筛查。')
         else:
             self.progress.setValue(100)
-            self.status.setText(f"废片筛查完成 · 检查 {result['total']} 张 · 保护 {result['protected']} 张 · 疑似废片 {result['candidates']} 张 · 读取失败 {len(result['failures'])} 张。")
+            self.status.setText(f"废片筛查完成　检查 {result['total']} 张　保护 {result['protected']} 张　疑似废片 {result['candidates']} 张　读取失败 {len(result['failures'])} 张。")
 
-    def refresh_quality(self):
-        report=self.store.quality_report(self.album)
-        self.quality_screening_mode=(report or {}).get('summary',{}).get('screening_mode')
-        self.quality_results=[]
-        if report:
-            for result in report['results']:
-                a=self.asset_by_id.get(result['id'])
-                if a and a['role']=='ordinary_jpeg' and not a['protected'] and (a['size'],a['mtime_ns'])==(result['size'],result['mtime_ns']):
-                    if self.quality_screening_mode=='secondary-v1' and a['decision']=='delete':continue
-                    self.quality_results.append(result)
-            summary=report['summary']
-            text=f"上次筛查：{summary['sensitivity']} · 检查 {summary['total']} 张 · 跳过受保护 {summary['protected']} 张 · 疑似 {len(self.quality_results)} 张（明显问题 {sum(r['severity']=='明显问题' for r in self.quality_results)} 张）。"
-            current=[[a[k] for k in ('id','size','mtime_ns','protected')] for a in self.assets if a['role']=='ordinary_jpeg']
-            if current!=report.get('inventory'): text+=' 目录已变化，请重新筛查更新结果。'
-            if summary.get('failures'): text+=f" 读取失败 {len(summary['failures'])} 张，未对这些照片作判断。"
-            if not self.quality_results: text+=' 当前未发现符合这档敏感度的候选。'
-        else: text='尚未筛查。点击开始筛查；结果是技术指标提示，是否为废片由你确认。'
-        self.quality_summary.setText(text)
-        if self.quality_results:
-            from .preferences import load_model,quality_hint
-            model=load_model(self.runtime,self.store.path)
-            for result in self.quality_results:
-                result['personal_keep']=quality_hint(model,self.asset_by_id[result['id']],{'metrics':result['metrics']})
-            self.quality_results.sort(key=lambda r:(r['severity']!='明显问题',
-                r['personal_keep'] if r['personal_keep'] is not None else .5,r['metrics'].get('acutance',1),r['path']))
+    def refresh_quality(self,report):
+        self.quality_report_ready,self.quality_screening_mode,self.quality_results=report
+        if self.quality_screening_mode==SECONDARY:
+            self.quality_results=[r for r in self.quality_results if self.asset_by_id[r['id']]['decision']!='delete']
         self.quality_entries={r['id']:r for r in self.quality_results}
-        self.refresh_quality_grid()
+        self.dirty.add(5)
+        if not self.restoring and self.tabs.currentIndex()==5:self.refresh_page(5)
 
     def filtered_quality(self):
-        choice=self.quality_filter.currentText()
-        if choice=='仅明显问题': return [r for r in self.quality_results if r['severity']=='明显问题']
-        if choice=='仅可疑问题': return [r for r in self.quality_results if r['severity']=='可疑问题']
-        return self.quality_results
+        return quality_projection(self.quality_results,self.quality_filter.currentText(),
+                                  self.issue_filter.currentIndex())
 
     def quality_label(self,result):
         a=self.asset_by_id[result['id']]
-        hint=' · 按以往习惯可能想保留' if (result.get('personal_keep') or 0)>=.75 else ''
-        return Path(a['path']).name+'\n'+result['severity']+' · '+' / '.join(i['label'] for i in result['issues'])+'\n'+DECISIONS[a['decision']]+hint
+        hint='　按以往习惯可能想保留' if (result.get('personal_keep') or 0)>=.75 else ''
+        return Path(a['path']).name+'\n'+result['severity']+'　'+' / '.join(i['label'] for i in result['issues'])+'\n'+DECISIONS[a['decision']]+hint
 
     def refresh_quality_grid(self):
-        self.thumbnail_loader.cancel(self.quality_thumb_owner); self.quality_grid.clear()
-        results=self.filtered_quality(); size=24
-        pages=max(1,(len(results)+size-1)//size); self.quality_page=min(self.quality_page,pages-1)
-        for result in results[self.quality_page*size:(self.quality_page+1)*size]:
-            a=self.asset_by_id[result['id']]
-            item=QListWidgetItem(self.icon(a),self.quality_label(result)); item.setData(Qt.ItemDataRole.UserRole,a['id'])
-            item.setToolTip(a['path']+'\n'+'\n'.join(i['detail'] for i in result['issues']))
-            self.quality_grid.addItem(item)
-        self.quality_page_label.setText(f'第 {self.quality_page+1}/{pages} 页 · {len(results)} 张候选 · 标记只记状态，不移动原片')
+        self.dirty.discard(5)
+        self.thumbnail_loader.cancel(self.quality_thumb_owner);self.quality_grid.blockSignals(True);self.quality_grid.clear()
+        rows=self.filtered_quality()
+        self.quality_items={}
+        for row in rows:
+            asset=self.asset_by_id[row['id']]
+            item=QListWidgetItem(self.quality_label(row));item.setData(Qt.ItemDataRole.UserRole,asset['id'])
+            item.setToolTip(asset['path']+'\n'+'\n'.join(i['detail'] for i in row['issues']));self.quality_grid.addItem(item)
+            self.quality_items[asset['id']]=item
+        self.quality_grid.blockSignals(False)
         self.load_visible_thumbnails()
-
-    def reset_quality_page(self,*args):
-        self.quality_page=0; self.refresh_quality_grid()
-
-    def change_quality_page(self,amount):
-        self.quality_page=max(0,self.quality_page+amount); self.refresh_quality_grid()
+        self.update_native_header()
 
     def quality_preview(self,item):
         self.open_preview(item.data(Qt.ItemDataRole.UserRole),[r['id'] for r in self.filtered_quality()],context='quality:standalone')
 
-    def quality_decide(self,decision):
+    def quality_decide(self,state):
         ids=[i.data(Qt.ItemDataRole.UserRole) for i in self.quality_grid.selectedItems()]
-        if ids: self.safe(lambda:self.apply_decisions(dict.fromkeys(ids,decision),'quality:standalone'))
+        if ids:self.safe(lambda:self.submit_decisions(dict.fromkeys(ids,state),'quality:standalone'))
 
-    def build_files(self):
-        pane = QWidget(); layout = QVBoxLayout(pane)
-        layout.addWidget(QLabel("以下按钮只生成预览清单。执行前需要核对；不永久删除、不覆盖。"))
-        bar = QHBoxLayout(); self.include_raw = QCheckBox("待删 JPG 清单中同时列出唯一匹配的 RAW/XMP"); bar.addWidget(self.include_raw); bar.addStretch(); layout.addLayout(bar)
-        bar = QHBoxLayout(); button("预览待删备份清单", lambda: self.make_plan("delete"), bar)
-        button("预览补齐精选 RAW", lambda: self.make_plan("fill_raw"), bar)
-        button("预览孤立 RAW 整理", lambda: self.make_plan("orphan"), bar); bar.addStretch(); layout.addLayout(bar)
-        layout.addWidget(QLabel("操作记录：仅支持恢复移动项目；复制的精选和图集导出不会通过恢复功能删除。"))
-        self.journal = table(["记录号", "状态", "操作", "原位置", "备份/复制位置"]); layout.addWidget(self.journal, 1)
-        bar = QHBoxLayout(); button("恢复选中的移动项目", self.restore_item, bar); bar.addStretch(); layout.addLayout(bar)
-        self.tabs.addTab(pane, "文件整理")
+    def make_plan(self,kind):
+        if not self.album:return
+        if kind=='delete':return self.execute_delete()
+        if self.operation_pending(kind):return
+        context=self.current_context()
+        key=self.file_result_key(kind,context);context['operation_key']=key
+        previous=self.file_results.get(key)
+        self.set_file_result(key,dict(context=context,state='busy',message='正在后台检查，完成后直接显示在本页。'))
+        work=self.file_workflow.check_job(context,kind)
+        accepted=self.run_task(work,self.plan_ready,kind={'fill_raw':'检查精选 RAW','orphan':'检查孤立 RAW'}[kind],context=context)
+        if not accepted:self.set_file_result(key,previous or dict(context=context,state='cancelled',message='队列已满，请稍后重试。'))
+        self.sync_file_results()
 
-    def make_plan(self, kind):
-        if not self.album: return
-        service = Operations(self.store, self.root); album = self.album; raw = self.include_raw.isChecked()
-        fn = {"delete": lambda: service.deletion(album, raw), "orphan": lambda: service.orphan_raws(album), "fill_raw": lambda: service.fill_selected_raws(album)}[kind]
-        def prepare(progress, control):
-            service.control, service.progress = control, progress
-            return fn()
-        self.run_task(prepare, self.show_plan)
-
-    def show_plan(self, plan):
-        dialog = PlanDialog(plan, self)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        plan_id = dialog.plan.get("id")
-        dialog.deleteLater()
-        self.refresh()
-        if accepted:
-            self.run_task(lambda progress, control: Operations(self.store, self.root).execute(plan_id, progress, control))
+    def show_plan(self,plan,context=None):
+        context=dict(context or self.completion_context or self.current_context())
+        key=self.file_result_key(plan['kind'],context)
+        self.set_file_result(key,dict(plan=plan,context=context,state='ready',message=f"可处理 {len(plan['actions'])} 个文件。"));self.sync_file_results()
 
     def refresh_journal(self):
-        rows = self.store.rows("SELECT j.* FROM journal j JOIN plans p ON p.id=j.plan_id WHERE p.album=? ORDER BY j.id DESC LIMIT 300", (self.album,))
-        self.journal.setRowCount(len(rows))
-        for i, r in enumerate(rows):
-            for col, key in enumerate(["id", "state", "action", "src", "dst"]): self.journal.setItem(i, col, QTableWidgetItem(str(r[key])))
+        self.ensure_files()
+        self.dirty.discard(2)
+        context=(str(self.store.path),self.album)
+        same=getattr(self,'history_context',None)==context
+        if not same:self.history_limit=300
+        selected=self.journal.item(self.journal.currentRow(),0) if same and self.journal.currentRow()>=0 else None
+        selected_id=selected.text() if selected else None;scroll=self.journal.verticalScrollBar().value() if same else 0
+        self.history_context=context
+        totals,rows=self.store.journal_page(self.album,self.history_limit)
+        self.journal.blockSignals(True);self.journal.setUpdatesEnabled(False);self.journal.setRowCount(len(rows))
+        states={'done':'已完成','restored':'已恢复','intent':'待核对','failed':'未完成','restoring':'恢复中'}
+        current=-1
+        for index,row in enumerate(rows):
+            if str(row['id'])==selected_id:current=index
+            for col,key in enumerate(('id','state','action','src','dst')):
+                value=states.get(row[key],row[key]) if key=='state' else {'move':'移动','copy':'复制'}.get(row[key],row[key]) if key=='action' else str(row[key])
+                item=QTableWidgetItem(value);item.setToolTip(value+(('\n'+row['error']) if row.get('error') else ''))
+                if col==0:item.setData(Qt.ItemDataRole.UserRole,row)
+                self.journal.setItem(index,col,item)
+        self.journal.setCurrentCell(current,0);self.journal.setUpdatesEnabled(True);self.journal.blockSignals(False)
+        self.journal.verticalScrollBar().setValue(scroll)
+        total=sum(totals.values());self.history_summary.setText(f'{self.album or "未选择照片组"}　已显示 {len(rows)}/{total} 条　移动 {totals.get("move",0)}　复制 {totals.get("copy",0)}')
+        self.history_more.setVisible(len(rows)<total);self.history_stack.setCurrentIndex(0 if rows else 1)
+        self.update_history_controls()
 
     def restore_item(self):
-        row = self.journal.currentRow()
-        if row < 0: return
-        journal_id = int(self.journal.item(row, 0).text())
-        if QMessageBox.question(self, "恢复移动", "恢复选中项目到记录中的原位置？已有文件不会覆盖。") == QMessageBox.StandardButton.Yes:
-            self.run_task(lambda progress, control: Operations(self.store, self.root).restore(journal_id))
-
-    def build_sets(self):
-        pane = QWidget(); layout = QVBoxLayout(pane)
-        bar = QHBoxLayout(); self.set_picker = QComboBox(); self.set_picker.setMinimumWidth(220); self.set_picker.currentIndexChanged.connect(self.refresh_set_items); bar.addWidget(self.set_picker)
-        button("新建图集", self.new_set, bar); button("删除图集并释放照片", self.drop_set, bar)
-        self.set_count = QSpinBox(); self.set_count.setRange(1, 30); self.set_count.setValue(self.settings["set_size"]); bar.addWidget(QLabel("张数")); bar.addWidget(self.set_count)
-        self.second_cover = QCheckBox("第 2 张可用成片"); self.second_cover.setChecked(self.settings["second_cover"]); bar.addWidget(self.second_cover)
-        button("自动补齐 / 重做未锁定项", self.generate_set, bar); bar.addStretch(); layout.addLayout(bar)
-        self.set_grid = QListWidget(); self.set_grid.setViewMode(QListWidget.ViewMode.IconMode); self.set_grid.setIconSize(QSize(250, 166))
-        self.set_grid.setGridSize(QSize(285, 235)); self.set_grid.setResizeMode(QListWidget.ResizeMode.Adjust); self.set_grid.setMovement(QListWidget.Movement.Static)
-        self.set_grid.itemDoubleClicked.connect(self.preview); layout.addWidget(self.set_grid, 1)
-        bar = QHBoxLayout(); button("锁定 / 解锁", self.toggle_set_lock, bar); button("移出图集", self.remove_set_item, bar)
-        button("向前", lambda: self.reorder_set(-1), bar); button("向后", lambda: self.reorder_set(1), bar)
-        button("预览导出清单", self.export_set, bar); bar.addStretch(); layout.addLayout(bar)
-        note = QLabel("首图必须来自成片；在图库选图后点击“加入当前图集”。手选图自动锁定。图集不参与偏好学习。自动组图目前依据结构/色彩差异。")
-        note.setWordWrap(True); layout.addWidget(note); self.tabs.addTab(pane, "图集")
+        row=self.journal.currentRow()
+        if row<0:return
+        journal_id=int(self.journal.item(row,0).text());context=self.current_context()
+        if QMessageBox.question(self,'恢复移动','恢复选中项目到记录中的原位置？已有文件不会覆盖。')!=QMessageBox.StandardButton.Yes:return
+        asset=self.store.journal_source_asset(journal_id)
+        self.run_task(self.file_workflow.restore_job(context,journal_id),kind='恢复文件',locked_ids=[asset['id']] if asset else (),context=context)
 
     def selected_set(self):
         return self.set_picker.currentData()
 
     def refresh_sets(self):
-        previous = self.selected_set(); self.set_picker.blockSignals(True); self.set_picker.clear()
-        for s in self.collections.list(self.album): self.set_picker.addItem(s["name"], s["id"])
-        index = self.set_picker.findData(previous)
-        if index >= 0: self.set_picker.setCurrentIndex(index)
-        self.set_picker.blockSignals(False); self.refresh_set_items()
+        self.dirty.discard(3)
+        previous=self.selected_set();entries=self.collections.list(self.album)
+        self.set_picker.blockSignals(True);self.set_list.blockSignals(True);self.set_picker.clear();self.set_list.clear()
+        counts=self.collections.member_counts()
+        for entry in entries:
+            self.set_picker.addItem(entry['name'],entry['id'])
+            item=QListWidgetItem(f"{entry['name']}　{counts.get(entry['id'],0)} 张");item.setData(Qt.ItemDataRole.UserRole,entry['id']);self.set_list.addItem(item)
+        index=self.set_picker.findData(previous)
+        if index>=0:self.set_picker.setCurrentIndex(index)
+        self.set_list.setCurrentRow(self.set_picker.currentIndex())
+        self.set_picker.blockSignals(False);self.set_list.blockSignals(False);self.refresh_set_items()
 
     def refresh_set_items(self):
-        self.thumbnail_loader.cancel(self.set_thumb_owner)
-        self.set_grid.clear(); set_id = self.selected_set()
-        if not set_id: return
-        for a in self.collections.items(set_id):
-            label = f"{a['slot']+1:02d} · {Path(a['path']).name}\n" + ("已锁定" if a["locked"] else "可自动替换")
-            item = QListWidgetItem(self.icon(a), label); item.setData(Qt.ItemDataRole.UserRole, a["id"]); item.setData(Qt.ItemDataRole.UserRole+1, a["slot"]); self.set_grid.addItem(item)
-        self.load_visible_thumbnails()
+        previous=self.set_grid.currentItem();slot=previous.data(Qt.ItemDataRole.UserRole+1) if previous else 0
+        self.thumbnail_loader.cancel(self.set_thumb_owner);self.set_grid.blockSignals(True);self.set_grid.clear()
+        set_id=self.selected_set()
+        if set_id and self.current_set_view!=set_id:
+            options=self.collections.options(set_id)
+            self.set_count.blockSignals(True);self.second_cover.blockSignals(True)
+            self.set_count.setValue(options['requested']);self.second_cover.setChecked(bool(options['second_cover']))
+            self.set_count.blockSignals(False);self.second_cover.blockSignals(False)
+        self.current_set_view=set_id
+        items=self.collections.items(set_id) if set_id else []
+        by_slot,size=set_slot_projection(items,self.set_count.value(),bool(set_id))
+        for index in range(size):
+            asset=by_slot.get(index)
+            label=f'{index+1:02d}　'+(Path(asset['path']).name if asset else '空位　成片封面' if index==0 else '空位')
+            if asset:label+='\n'+('锁定　手动保留位置' if asset['locked'] else '已占用　可自动替换')
+            item=QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole,asset['id'] if asset else None);item.setData(Qt.ItemDataRole.UserRole+1,index);self.set_grid.addItem(item)
+        self.set_grid.blockSignals(False)
+        if size:self.set_grid.setCurrentRow(min(slot or 0,size-1))
+        self.set_summary.setText(f'{len(items)}/{size} 张　锁定 {sum(a["locked"] for a in items)}　空位 {size-len(items)}')
+        self.refresh_set_candidates();self.update_set_slot_info();self.load_visible_thumbnails();self.sync_file_results()
+        self.native_set_members=by_slot
+        entry=self.collections.name_entry(self.selected_set()) if self.selected_set() else None
+        self.native_set_title.setText(entry['name'] if entry else '暂无图集')
+        available=sum(item['present'] for item in self.native_set_members.values());missing=len(self.native_set_members)-available
+        self.set_summary.setText(f"{available}/{self.set_grid.count()}张　锁定{sum(item['locked'] for item in self.native_set_members.values())}"+(f'　已移出{missing}张' if missing else ''))
+        busy=self.set_is_busy(self.selected_set());enabled=bool(self.selected_set()) and not busy
+        self.fill_set_action.setEnabled(enabled);self.redo_set_action.setEnabled(enabled)
+        self.set_grid.viewport().update()
 
     def new_set(self):
         if self.album:
             set_id = self.collections.create(self.album); self.refresh_sets(); self.set_picker.setCurrentIndex(self.set_picker.findData(set_id))
 
     def drop_set(self):
+        if self.set_is_busy(self.selected_set()):return
         set_id = self.selected_set()
         if set_id and QMessageBox.question(self, "删除图集记录", "释放此图集占用的照片？照片文件及导出副本不受影响。") == QMessageBox.StandardButton.Yes:
             self.collections.drop(set_id); self.refresh()
 
-    def generate_set(self):
-        set_id = self.selected_set()
-        if not set_id: self.new_set(); set_id = self.selected_set()
-        if set_id:
-            result = self.safe(lambda: self.collections.generate(set_id, self.set_count.value(), self.second_cover.isChecked()))
-            self.refresh()
-            if result: self.status.setText(f"已生成 {result['count']}/{result['requested']} 张。" + result["message"])
+    def generate_set(self):self.generate_set_mode(True)
 
     def add_to_set(self):
-        set_id = self.selected_set()
-        if not set_id:
-            self.show_error("请先在图集页面新建图集，再选择封面或普通图。"); return
-        for item in self.gallery.selectedItems():
-            if self.safe(lambda i=item: self.collections.add(set_id, i.data(Qt.ItemDataRole.UserRole))) is None:
-                pass
-        self.refresh()
+        ids=[item.data(Qt.ItemDataRole.UserRole) for item in self.gallery.selectedItems()]
+        if not ids:return
+        sets=self.collections.list(self.album);labels=[s['name'] for s in sets]+['新建图集']
+        label,ok=QInputDialog.getItem(self,'加入图集','选择目标图集；手选照片自动锁定',labels,max(0,self.set_picker.currentIndex()),False)
+        if not ok:return
+        service=self.collections;album=self.album;set_id=next((s['id'] for s in sets if s['name']==label),None)
+        work=lambda progress,control:service.add_batch(album,set_id,ids,control)
+        self.run_task(work,self.generation_finished,kind='加入图集',set_id=set_id)
 
     def set_item(self):
         item = self.set_grid.currentItem()
         return (self.selected_set(), item.data(Qt.ItemDataRole.UserRole+1)) if item else (None, None)
 
     def toggle_set_lock(self):
-        set_id, slot = self.set_item()
-        if set_id:
-            a = next(a for a in self.collections.items(set_id) if a["slot"] == slot)
-            self.collections.lock(set_id, slot, not a["locked"]); self.refresh_set_items()
+        set_id,slot=self.set_item()
+        if not set_id or self.set_is_busy(set_id):return
+        item=next((a for a in self.collections.items(set_id) if a['slot']==slot),None)
+        if item:self.collections.lock(set_id,slot,not item['locked']);self.refresh_set_items()
 
     def remove_set_item(self):
-        set_id, slot = self.set_item()
-        if set_id: self.collections.remove(set_id, slot); self.refresh()
+        set_id,slot=self.set_item()
+        if set_id and not self.set_is_busy(set_id):self.collections.remove(set_id,slot);self.refresh_sets()
 
-    def reorder_set(self, delta):
-        set_id, slot = self.set_item()
-        if set_id: self.safe(lambda: self.collections.reorder(set_id, slot, delta)); self.refresh_set_items()
+    def reorder_set(self,delta):
+        set_id,slot=self.set_item()
+        if set_id and not self.set_is_busy(set_id):self.safe(lambda:self.collections.reorder(set_id,slot,delta));self.refresh_set_items()
 
     def export_set(self):
-        set_id = self.selected_set()
-        if set_id: self.run_task(lambda progress, control: Operations(self.store, self.root).export_set(set_id), self.show_plan)
-
-    def build_learning(self):
-        pane = QWidget(); layout = QVBoxLayout(pane)
-        from .learning_panel import LearningPanel
-        self.learning_panel=LearningPanel(self);self.learning=self.learning_panel.details;layout.addWidget(self.learning_panel,1)
-        bar = QHBoxLayout()
-        bar.addWidget(QLabel("同时分析照片数")); self.analysis_workers = QSpinBox(); self.analysis_workers.setRange(0, 8); self.analysis_workers.setSpecialValueText("自动")
-        self.analysis_workers.setValue(self.settings.get("analysis_workers", 0)); self.analysis_workers.valueChanged.connect(lambda v: self.save_setting("analysis_workers", v)); bar.addWidget(self.analysis_workers)
-        bar.addWidget(QLabel("额外间隔")); self.delay = QSpinBox(); self.delay.setRange(0, 2000); self.delay.setSuffix(" ms"); self.delay.setValue(self.settings["delay_ms"])
-        self.delay.valueChanged.connect(lambda v: self.save_setting("delay_ms", v)); bar.addWidget(self.delay)
-        bar.addStretch(); layout.addLayout(bar)
-        self.tabs.addTab(pane, "学习与资源")
+        set_id=self.selected_set()
+        if not set_id or self.set_is_busy(set_id):return
+        self.ensure_files()
+        context=self.current_context();context['set_id']=set_id
+        key=self.file_result_key('export',context);context['operation_key']=key
+        self.closed_export_panels.discard(key)
+        previous=self.file_results.get(key)
+        self.set_file_result(key,dict(context=context,state='busy',message='正在检查图集导出文件。'))
+        check=self.file_workflow.check_job(context,'export')
+        if not self.run_task(check,self.plan_ready,kind='检查图集导出',set_id=set_id,context=context):
+            self.set_file_result(key,previous or dict(context=context,state='cancelled',message='队列已满，请稍后重试。'))
+        self.sync_file_results()
 
     def refresh_learning(self):
+        self.dirty.discard(4)
         from .learning_report import learning_report
         self.learning_snapshot=learning_report(self.store,self.runtime)
         self.learning_panel.bind(self.learning_snapshot,self.auto_learning.activity())
-        if hasattr(self,'update_learning_activity'):self.update_learning_activity()
+        self.update_learning_activity()
 
     def learning_updated(self,message):
-        if self.tabs.currentIndex()==4: self.refresh_learning()
-        # Keep background notices away from the active review/status workflow.
-        self.learning.setToolTip(message)
+        self.update_learning_activity()
+        self.learning_panel.last_result.setToolTip(message)
+        if not self.auto_learning.closed and (self.settings_dialog.isVisible() or self.auto_learning.process is None):self.learning_refresh_timer.start()
 
     def train_preferences(self):
         self.auto_learning.maybe_start(force=True)
 
-    def closeEvent(self, event):
+    def closeEvent(self,event):
+        self.scroll_updates.timer.stop()
+        self.learning_refresh_timer.stop()
+        self.task_queue.clear();self.position_timer.stop();self.remember_work_position();self.position_timer.stop();self.flush_work_position()
+        self.thumbnail_loader.cancel(self.set_candidate_thumb_owner)
+        for dialog in self.findChildren(PlanDialog):self.thumbnail_loader.cancel(dialog.thumb_owner)
+        for card in self.findChildren(PhotoCard):
+            if card.thumb_owner is not None:self.thumbnail_loader.cancel(card.thumb_owner)
         if self.thread is not None:
             self.cancel(); self.status.setText("正在取消任务，请任务停止后再关闭。"); event.ignore()
         else:
@@ -881,17 +929,691 @@ class BaseWindow(QMainWindow):
             self.thumbnail_loader.cancel(self.gallery_thumb_owner); self.thumbnail_loader.cancel(self.set_thumb_owner)
             self.thumbnail_loader.cancel(self.quality_thumb_owner)
             event.accept()
+        if event.isAccepted():self.thumbnail_loader.pool.waitForDone(1000)
+        if event.isAccepted():
+            self.closing=True;self.library_loader.close()
+            for dialog in list(self.previews):dialog.close()
 
-    def showEvent(self, event):
+    def showEvent(self,event):
         super().showEvent(event)
         QTimer.singleShot(0, self.load_visible_thumbnails)
+        if sys.platform=='win32' and QApplication.platformName()!='offscreen':
+            import ctypes
+            dark=ctypes.c_int(1)
+            try:ctypes.windll.dwmapi.DwmSetWindowAttribute(int(self.winId()),20,ctypes.byref(dark),ctypes.sizeof(dark))
+            except (OSError,AttributeError):pass
 
+    def open_settings(self):self.refresh_learning();self.settings_dialog.show();self.settings_dialog.raise_()
 
-from .workspace_ui import WorkspaceUI
-from .scroll_ui import ScrollUI
-from .native_ui import NativeUI
-from .live_refresh import LiveRefreshUI
+    def open_learning_details(self):self.open_settings()
 
+    def workspace_changed(self,index):
+        self.side_stack.setCurrentIndex(index)
+        if index==0:
+            row=next((i for i in range(self.photo_navigation.count()) if self.photo_navigation.item(i).data(Qt.ItemDataRole.UserRole)==self.last_photo_task),0)
+            if self.photo_navigation.currentRow()==row:self.photo_task_changed(row)
+            else:self.photo_navigation.setCurrentRow(row)
+        elif index==1:
+            self.ensure_files()
+            self.tabs.setCurrentIndex(2);self.file_navigation.setCurrentRow(max(0,self.file_navigation.currentRow()))
+        else:self.tabs.setCurrentIndex(3);self.refresh_page(3)
+        self.sync_file_results()
+        self.load_visible_thumbnails();self.remember_work_position()
+        self.photo_heading.setVisible(index==0);self.photo_tools.setVisible(index==0);self.new_set_native.setVisible(index==2);self.side_caption.setText(('照片精简','文件工具','我的图集')[index]);self.update_native_header()
 
-class MainWindow(NativeUI, LiveRefreshUI, ScrollUI, WorkspaceUI, BaseWindow):
-    """The services stay independent from the three-workspace presentation."""
+    def photo_task_changed(self,row):
+        if row<0:return
+        task=self.photo_navigation.item(row).data(Qt.ItemDataRole.UserRole);previous=self.last_photo_task;self.last_photo_task=task
+        if self.read_context and not self.restoring and task!=self.read_context['task']:self.read_context['restore']=False
+        if task!=previous:
+            for grid in (self.gallery,self.compare,self.quality_grid):grid.clearSelection()
+        if task=='similar':self.tabs.setCurrentIndex(1)
+        elif task=='quality':self.tabs.setCurrentIndex(5)
+        else:
+            mode={'ordinary':'普通 JPG','pending':'待删 JPG','protected':'受保护图片'}[task]
+            if task=='pending' and previous!='pending':self.pending_queue_ids=None
+            if self.filter.currentText()!=mode:
+                with QSignalBlocker(self.filter):self.filter.setCurrentText(mode)
+                self.dirty.add(0)
+            elif task=='pending' and previous!='pending':
+                self.dirty.add(0)
+            self.tabs.setCurrentIndex(0)
+            self.refresh_page(0)
+            self.update_gallery_actions(task=='pending')
+            self.save_setting('view_'+task,'网格')
+        self.remember_work_position()
+        self.update_native_header()
+
+    def ensure_files(self):
+        if not self.file_panels and not self.closing:
+            build_files(self)
+            self.sync_file_results()
+
+    def file_task_changed(self,row):
+        self.ensure_files()
+        self.tabs.setCurrentIndex(2)
+        self.file_stack.setCurrentIndex(max(0,row))
+        if row==2:self.refresh_page(2);self.journal.setFocus()
+        self.sync_file_results()
+
+    def load_older_history(self):
+        self.history_limit+=300;self.refresh_journal()
+
+    def update_history_controls(self):
+        item=self.journal.item(self.journal.currentRow(),0) if self.journal.currentRow()>=0 else None
+        row=item.data(Qt.ItemDataRole.UserRole) if item else None
+        self.history_restore.setEnabled(bool(row and row['action']=='move' and row['state'] in {'done','intent','failed'}) and not self.album_is_moving())
+
+    def set_list_changed(self,row):
+        item=self.set_list.item(row)
+        if item:self.set_picker.setCurrentIndex(self.set_picker.findData(item.data(Qt.ItemDataRole.UserRole)))
+
+    def update_workspace_counts(self):
+        cached=workspace_summary(self.assets,self.group_data,self.quality_results,self.workspace_counts)
+        self.workspace_counts=cached
+        photos,protected,cull,similar,quality,pending=(cached[k] for k in ('photos','protected','cull','similar','quality','pending'))
+        analyzed=bool(self.analysis_report_ready)
+        screened=bool(self.quality_report_ready)
+        union=f'{cached["both"]} 张' if analyzed and screened else '部分结果' if analyzed or screened else '尚未分析'
+        self.summary.setText(f'{self.album or "选择拍摄组"} 　 普通 JPG {photos} 张 　 保护 {protected} 张 　 可精简 {cull} 张 　 候选并集 {union} 　 待删 {len(pending)} 张')
+        labels=[f'普通照片\n{photos} 张' if self.assets else '普通照片\n未扫描',f'相似复核\n{similar} 张　{len(self.group_data)} 组' if analyzed else '相似复核\n尚未分析',f'废片筛查\n{quality} 张' if screened else '废片筛查\n尚未检测',f'待删复核\n{len(pending)} 张',f'精选与成片\n{cached["selected"]} 张']
+        values=(photos if self.assets else None,similar if analyzed else None,quality if screened else None,len(pending),cached['selected'])
+        for row,label in enumerate(labels):
+            item=self.photo_navigation.item(row);item.setText(label);item.setToolTip(label.replace('\n','　'))
+            item.setData(Qt.ItemDataRole.UserRole+3,str(values[row]) if values[row] is not None else None)
+        self.summary.setToolTip(cached['tooltip'])
+        self.delete_entry.setEnabled(bool(pending) and not self.album_is_moving() and not self.operation_pending('delete'))
+        self.update_native_header()
+
+    def gallery_filter_changed(self,text):
+        if text=='待删 JPG':self.pending_queue_ids=None
+        self.update_gallery_actions(text=='待删 JPG')
+
+    def update_gallery_actions(self,pending):
+        self.delete_bar.setVisible(pending)
+        self.delete_entry.setVisible(pending)
+        if not pending:self.delete_report.hide()
+        else:self.sync_file_results()
+        self.native_gallery_footer.setVisible(not pending and self.last_photo_task!='protected')
+
+    def update_gallery_selection(self):
+        self.gallery_selection.setText(f'已选 {len(self.gallery.selectedItems())} 张')
+        item=self.gallery.currentItem()
+        if item:self.gallery_id=item.data(Qt.ItemDataRole.UserRole)
+
+    def expand_quality(self,item):self.quality_grid.setCurrentItem(item);self.quality_preview(item)
+
+    def expand_gallery(self,item):
+        self.gallery.setCurrentItem(item);self.preview(item)
+
+    def expand_review_asset(self,aid):
+        self.open_review_preview(aid)
+
+    def can_split_review_group(self):
+        group = self.current_group()
+        return bool(group and group.get('parent_count',len(group['members'])) > REVIEW_LIMIT)
+
+    def split_review_group(self):
+        if not self.can_split_review_group(): return
+        group, context = self.current_group(), self.current_context()
+        if group.get('split_parent'):
+            group = next(g for g in self.store.groups(self.album) if g['id']==group['split_parent'])
+        parent = group['id']
+        running = [self.task_context, *(job[2] for job in self.task_queue)]
+        if any(self.context_matches(job) and job.get('split_parent')==parent for job in running): return
+        context['split_parent'] = parent
+        photos = sorted((self.asset_by_id[aid] for aid in group_members(group)), key=lambda asset: asset['path'])
+
+        work=split_job(context,group,photos)
+
+        def finished(result):
+            if result.get('cancelled'):
+                self.status.setText('本组重新分类已取消');return
+            if result.get('changed'):
+                self.status.setText('原组已更新，请在当前复核结果中重新选择');return
+            if self.context_matches(context):
+                current = self.current_group()
+                item = self.compare.currentItem()
+                aid = item.data(Qt.ItemDataRole.UserRole) if item else None
+                self.refresh_review(anchor_group=current['id'] if current else None,anchor_photo=aid)
+                item = self.review_items.get(aid)
+                if item is not None:self.compare.setCurrentItem(item)
+                self.update_workspace_counts()
+                self.remember_work_position()
+                self.synchronize_open_viewers()
+            self.status.setText(f"已重新分类为 {result['parts']} 个小组")
+
+        if self.run_task(work,finished,kind=SPLIT_TASK,context=context) and self.thread and self.task_context.get('split_parent')!=parent:
+            self.status.setText('本组重新分类已排队')
+
+    def shortcut_action(self,fn):
+        if QApplication.activeModalWidget():return
+        if isinstance(QApplication.focusWidget(),(QLineEdit,QTextEdit,QAbstractSpinBox,QComboBox)):return
+        fn()
+
+    def decide_current(self,state):
+        if self.tabs.currentIndex()==0:self.gallery_decide(state)
+        elif self.tabs.currentIndex()==1:self.review_decide(state)
+        elif self.tabs.currentIndex()==5:self.quality_decide(state)
+
+    def expand_current(self):
+        grid={0:self.gallery,1:self.compare,5:self.quality_grid}.get(self.tabs.currentIndex())
+        if grid and grid.currentItem():
+            item=grid.currentItem()
+            if grid is self.gallery:self.expand_gallery(item)
+            elif grid is self.compare:self.open_review_preview(item.data(Qt.ItemDataRole.UserRole))
+            else:self.expand_quality(item)
+
+    def select_current_page(self):
+        grid={0:self.gallery,1:self.compare,5:self.quality_grid}.get(self.tabs.currentIndex())
+        if grid:
+            grid.clearSelection()
+            for row in visible_rows(grid,margin=False):grid.item(row).setSelected(True)
+
+    def remember_work_position(self):
+        if self.restoring:return
+        if not self.album:return
+        positions=self.settings.setdefault('ui_positions',{})
+        positions[self.store.path.stem+'|'+self.album]={'workspace':('photos','files','sets')[self.workspaces.currentIndex()],'task':self.last_photo_task,'page':0,
+            'group':(self.current_group() or {}).get('id'),'candidate':self.review_candidate,'gallery':self.gallery_id}
+        self.position_timer.start()
+
+    def flush_work_position(self):
+        self.settings_writer.save(self.settings)
+
+    def restore_work_position(self):
+        position=self.settings.get('ui_positions',{}).get(self.store.path.stem+'|'+str(self.album),{})
+        self.last_photo_task=position.get('task','ordinary')
+        workspace=position.get('workspace','photos')
+        # Read positions saved before the file-tools tab moved to second place.
+        if isinstance(workspace,int):workspace={0:'photos',1:'sets',2:'files'}.get(workspace,'photos')
+        self.restoring=True
+        try:
+            with QSignalBlocker(self.workspaces):self.workspaces.setCurrentIndex({'photos':0,'files':1,'sets':2}.get(workspace,0))
+            self.workspace_changed(self.workspaces.currentIndex())
+        finally:self.restoring=False
+        self.refresh_page(self.tabs.currentIndex())
+        for row,group in enumerate(self.group_data):
+            if group['id']==position.get('group'):self.group_list.setCurrentRow(row);break
+        if position.get('candidate') in self.review_items:self.review_candidate=position['candidate']
+        if position.get('gallery') in self.asset_by_id:self.gallery_id=position['gallery']
+
+    def start_secondary_screening(self):
+        if not self.album:return
+        context=self.current_context();store,runtime,root,album=(context[k] for k in ('store','runtime','root','album'))
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(self, '高强度二次筛查',
+            f'将把拍摄组「{album}」中未受保护的普通照片清回「未决定」。\n\n清空保留和待删标记并开始筛查？',
+            buttons.Yes | buttons.Cancel, buttons.Cancel)
+        if answer != buttons.Yes:return
+        context['origin_photo_view']=self.photo_navigation.currentRow() if self.workspaces.currentIndex()==0 else None
+        settings=dict(self.settings,screening_mode=SECONDARY)
+        work=secondary_job(context,settings,lambda *args: Scanner(*args),self.decisions.pool,self.secondary_marks_cleared.emit)
+        self.run_task(work,self.secondary_screening_finished,kind='高强度二次筛查',context=context)
+
+    def refresh_secondary_marks(self,context):
+        if self.context_matches(context):
+            self.pending_queue_ids=None
+            self.refresh()
+
+    def secondary_screening_finished(self,result):
+        count = result.get('reset_count')
+        cleared = f'　已清空 {count} 张照片的标记' if count else ''
+        if result.get('cancelled'):
+            self.status.setText(f'已取消高强度二次筛查{cleared}');return
+        if result.get('complete') is False:
+            self.status.setText(f'扫描未完整完成，未开始高强度二次筛查{cleared}');return
+        self.progress.setValue(100)
+        self.status.setText(f"高强度二次筛查完成　相似候选 {result['candidates']} 张　疑似废片 {result.get('quality_candidates',0)} 张{cleared}")
+        origin=(self.completion_context or {}).get('origin_photo_view')
+        if self.context_matches(self.completion_context,self.read_context) and self.workspaces.currentIndex()==0 and origin in {0,1} and self.photo_navigation.currentRow()==origin:
+            self.workspaces.setCurrentIndex(0)
+            self.photo_navigation.setCurrentRow(1 if result.get('groups') else 2)
+
+    def update_learning_activity(self):
+        activity=self.auto_learning.activity()
+        if activity['code']=='collecting' and getattr(self,'learning_snapshot',{}).get('enabled'):activity={**activity,'label':'已启用'}
+        self.learning_status.setText('偏好学习');self.learning_status.setToolTip(activity['message'])
+        self.learning_panel.set_activity(activity)
+
+    def current_context(self):
+        return dict(store=self.store,runtime=self.runtime,root=self.root,album=self.album)
+
+    def context_matches(self,context,target=None):
+        target=target or self.current_context()
+        return bool(context and context['store'].path==target['store'].path and context['root']==target['root'] and context['album']==target['album'])
+
+    def start_request(self,request):
+        context=request[2]
+        self.status.setText(f"{context['album']}　{context['kind']}　正在开始")
+        self.status.setToolTip(str(context['root']));self.progress.setRange(0,0)
+        self.tasks.prepare(request,parent=self,progress=self.task_progress,
+                           succeeded=self.task_success,failed=self.show_error,
+                           finished=self.task_finished)
+        self.set_busy(True)
+        self.thread.start()
+
+    def update_busy_controls(self,*,all_viewers=False):
+        self.queue_label.setText(f'排队 {len(self.task_queue)} 项' if self.task_queue else '')
+        self.sync_file_results()
+        self.update_workspace_counts()
+        set_busy=self.set_is_busy(self.selected_set())
+        self.set_count.setEnabled(not set_busy);self.second_cover.setEnabled(not set_busy)
+        self.fill_set_action.setEnabled(bool(self.selected_set()) and not set_busy);self.redo_set_action.setEnabled(bool(self.selected_set()) and not set_busy)
+        if hasattr(self,'style_set_button'):self.style_set_button.setEnabled(bool(self.selected_set()) and not set_busy and not self.style_set_pending(self.selected_set()))
+        self.synchronize_open_viewers(None if all_viewers else (self.store.path,self.album))
+
+    def style_set_pending(self,set_id):
+        return bool(set_id and any(c.get('set_id')==set_id and c['kind']=='图集调色导出' and self.context_matches(c) for _,_,c in self.task_queue))
+
+    def style_current_set(self):
+        from .xmp_style import XmpStyle
+        from PySide6.QtWidgets import QFileDialog
+        set_id=self.selected_set()
+        if not set_id or self.set_is_busy(set_id) or self.style_set_pending(set_id):return
+        context=self.current_context();service=XmpStyle(self.store,self.runtime,self.root)
+        saved=self.settings.get('set_xmp_references',{}).get(set_id)
+        override=(self.root/saved if saved and not Path(saved).is_absolute() else Path(saved)) if saved else None
+        try:reference=service.reference(set_id,override)
+        except FileNotFoundError:
+            filename,_=QFileDialog.getOpenFileName(self,'选择封面成片对应的 XMP',str(self.root/self.album),'Camera Raw 参数 (*.xmp *.XMP)')
+            if not filename:return
+            try:reference=service.reference(set_id,filename)
+            except (ValueError,OSError) as exc:self.show_error(exc);return
+        except (ValueError,OSError) as exc:self.show_error(exc);return
+        refs=dict(self.settings.get('set_xmp_references',{}))
+        refs[set_id]=reference.relative_to(self.root).as_posix() if reference.is_relative_to(self.root) else str(reference)
+        self.save_setting('set_xmp_references',refs)
+        work=self.file_workflow.style_job(context,service,set_id,reference)
+        self.run_task(work,self.style_set_finished,kind='图集调色导出',set_id=set_id,context=context)
+
+    def style_set_finished(self,result):
+        if result.get('cancelled'):self.status.setText('图集调色已取消，原图未修改');return
+        if self.context_matches(self.completion_context,self.read_context):self.refresh()
+        message=f"图集调色副本已导出 {result['done']}/{result['total']}：{result['folder']}"
+        if result.get('warnings'):message+=f"　{len(result['warnings'])} 张缺少唯一 RAW，使用封面参考匹配"
+        if result.get('error'):message+='　'+result['error']
+        self.status.setText(message)
+
+    def clear_queued_tasks(self):
+        self.file_workflow.cancel_queued(self.task_queue)
+        self.tasks.restart_read=False
+        self.task_queue.clear();self.update_busy_controls()
+
+    def start_next_request(self):
+        if self.thread is None and self.task_queue:self.start_request(self.task_queue.popleft())
+
+    def apply_new_results(self):
+        group=(self.current_group() or {}).get('id');candidate=self.review_candidate
+        self.deferred_results=False;self.new_results_button.hide();self.refresh()
+        for row,item in enumerate(self.group_data):
+            if item['id']==group:self.group_list.setCurrentRow(row);break
+        if candidate in self.review_items:self.review_candidate=candidate
+
+    def photo_is_locked(self,asset):
+        context=self.task_context
+        if not context or not self.context_matches(context):return False
+        return asset['id'] in context.get('locked_ids',set()) or asset['logical_key'] in context.get('locked_keys',set())
+
+    def album_is_moving(self):
+        return self.context_matches(self.task_context) and self.task_context['kind'] in {'执行文件清单','恢复文件'}
+
+    def set_is_busy(self,set_id):
+        return bool(self.context_matches(self.task_context) and self.task_context.get('set_id')==set_id and set_id)
+
+    def plan_ready(self,plan):
+        context=self.completion_context or self.current_context()
+        key=context.get('operation_key') or self.file_result_key(plan.get('kind','fill_raw'),context)
+        count=len(plan['actions']);checks=len(plan.get('checks',[]));kind=plan.get('kind',key[3])
+        if kind=='fill_raw':
+            copies=sum(a['action']=='copy' for a in plan['actions']);moves=count-copies
+            message=f"{context['album']}　待补齐 {copies} 个文件　精选孤立 RAW/XMP 待移入备份 {moves} 个文件"
+        elif kind=='export':message=f"{context['album']}　待导出 {count} 张照片（复制）"
+        else:message=f"{context['album']}　检查 {checks} 项　可处理 {count} 个文件"
+        self.set_file_result(key,dict(plan=plan,context=dict(context),state='ready',message=message))
+        self.status.setText(message);self.sync_file_results()
+
+    def file_result_key(self,kind,context=None):
+        context=context or self.current_context()
+        return self.file_workflow.key(kind,context)
+
+    def set_file_result(self,key,record):
+        self.file_workflow.set_record(key,record)
+
+    def operation_pending(self,kind):
+        key=self.file_result_key(kind)
+        return any(context and context.get('operation_key')==key for context in [self.task_context,*[request[2] for request in self.task_queue]])
+
+    def sync_file_results(self):
+        record=self.file_results.get(self.file_result_key('delete'))
+        self.delete_report.setVisible(bool(record) and self.filter.currentText()=='待删 JPG')
+        if record:
+            text=record.get('message','')
+            warnings=record.get('plan',{}).get('warnings',[])
+            if warnings:text+='\n'+'\n'.join(warnings)
+            if text!=self.delete_report.toPlainText():self.delete_report.setPlainText(text)
+        if not self.file_panels:return
+        for kind,panel in self.file_panels.items():
+            record=self.file_results.get(self.file_result_key(kind))
+            if panel.record is not record:panel.bind(record)
+            panel.check_button.setEnabled(bool(self.album) and not self.operation_pending(kind) and not self.album_is_moving())
+            panel.execute_button.setEnabled(bool(record and record.get('plan',{}).get('actions') and record['state']=='ready') and not self.album_is_moving())
+        context=self.current_context();context['set_id']=self.selected_set()
+        record=self.file_results.get(self.file_result_key('export',context))
+        if self.export_panel.record is not record:self.export_panel.bind(record)
+        self.export_panel.setVisible(bool(record) and self.file_result_key('export',context) not in self.closed_export_panels)
+        self.export_panel.check_button.setEnabled(not self.set_is_busy(self.selected_set()))
+        self.export_panel.execute_button.setEnabled(bool(record and record.get('plan',{}).get('actions') and record['state']=='ready') and not self.album_is_moving())
+
+    def execute_inline_plan(self,kind):
+        context=self.current_context()
+        if kind=='export':context['set_id']=self.selected_set()
+        key=self.file_result_key(kind,context);record=self.file_results.get(key)
+        if not record or record['state']!='ready' or self.album_is_moving():return
+        plan=record.get('plan')
+        if not plan or not plan['actions']:return
+        context=dict(record['context'],operation_key=key)
+        ids={a['asset_id'] for a in plan['actions'] if a.get('asset_id')}
+        self.set_file_result(key,dict(record,state='busy',message='正在执行；文件逐项记录，不覆盖已有目标。'))
+        execute=self.file_workflow.execute_job(context,plan)
+        if not self.run_task(execute,self.file_execution_finished,kind='执行文件清单',locked_ids=ids,set_id=context.get('set_id'),context=context):self.set_file_result(key,record)
+        self.sync_file_results()
+
+    def close_export_panel(self):
+        context=self.current_context();context['set_id']=self.selected_set()
+        self.closed_export_panels.add(self.file_result_key('export',context));self.export_panel.hide()
+
+    def execute_delete(self,context=None,scope=None):
+        context=context or self.current_context()
+        if not self.context_matches(context):
+            self.status.setText('拍摄组已切换，请在原拍摄组重新确认删除。');return
+        if not self.album or self.album_is_moving() or self.operation_pending('delete'):return
+        save_key=(self.store.path,self.album)
+        ids={a['id'] for a in self.assets if a['role']=='ordinary_jpeg' and a['decision']=='delete'}
+        if self.saving_decisions[save_key]:
+            self.delete_after_save=(*save_key,context,ids | self.saving_ids[save_key].keys())
+            self.status.setText('正在保存照片状态，保存后执行删除…');return
+        if scope is not None:ids &= scope
+        if not ids:return
+        key=self.file_result_key('delete',context);context['operation_key']=key
+        previous=self.file_results.get(key)
+        self.set_file_result(key,dict(context=context,state='busy',message='正在检查并移至备份；JPG 与对应 RAW / XMP 联动处理。'))
+        execute=self.file_workflow.deletion_job(context,ids)
+        if not self.run_task(execute,self.file_execution_finished,kind='执行文件清单',locked_ids=ids,context=context):
+            self.set_file_result(key,previous or dict(context=context,state='cancelled',message='队列已满，请稍后重试。'))
+        self.sync_file_results()
+
+    def add_photo_to_selected(self, asset):
+        self.change_selection(asset)
+
+    def change_selection(self, asset, remove=False):
+        if asset['album'] != self.album or self.photo_is_locked(asset):return
+        context=self.current_context()
+        kind='移出精选' if remove else '加入精选'
+        self.status.setText(f'{kind}　{Path(asset["path"]).name}')
+
+        work=self.file_workflow.selection_job(context,asset,remove)
+
+        def finished(result):
+            message=f'{kind}未完成'
+            if remove and result['done']:
+                message='已移出精选，可在文件工具中恢复'
+            elif result.get('selected'):
+                message='已在精选中' if result['already'] else '已加入精选'
+                synced=result['done']-int(not result['already'])
+                if synced:message+=f'　已同步 {synced} 个 RAW / XMP 文件'
+            details=[*result['warnings']]
+            if result.get('error'):details.append(result['error'])
+            text='　'.join([context['album'],Path(asset['path']).name,message,*details])
+            self.status.setText(text);self.status.setToolTip(text)
+
+        self.run_task(work,finished,kind=kind,locked_ids=(asset['id'],),context=context)
+
+    def file_execution_finished(self,result):
+        context=self.completion_context;plan=result['plan'];key=context['operation_key']
+        message=(f"已移至备份 {result['done']}/{result['total']} 个文件" if plan['kind']=='delete' else f"已完成 {result['done']}/{result['total']} 个文件")
+        if result['state']=='empty':message='当前待删范围已无可处理的文件。'
+        if result.get('error'):message+='　'+result['error']
+        if plan.get('warnings'):message+=f"　{len(plan['warnings'])} 条提示见下方"
+        self.set_file_result(key,dict(plan=plan,context=dict(context),state='finished',message=message,done=result['done']))
+        self.status.setText(f"{context['album']}　{message}");self.sync_file_results()
+
+    def delete_group(self):
+        group=self.current_group()
+        if not group:return
+        fresh=self.asset_by_id
+        ids=[aid for aid in group_members(group) if aid in fresh and fresh[aid]['present'] and fresh[aid]['role']=='ordinary_jpeg' and not fresh[aid]['protected']]
+        if ids:self.safe(lambda:self.submit_decisions(dict.fromkeys(ids,'delete'),decision_contexts(group,ids)))
+
+    def set_options_changed(self,*args):
+        set_id=self.selected_set()
+        if set_id and not self.set_is_busy(set_id):self.collections.save_options(set_id,self.set_count.value(),self.second_cover.isChecked())
+        self.save_setting('set_size',self.set_count.value());self.save_setting('second_cover',self.second_cover.isChecked());self.refresh_set_items()
+
+    def refresh_set_candidates(self):
+        if not self.album:
+            self.set_candidates.clear();self.set_candidate_assets=[];return
+        self.thumbnail_loader.cancel(self.set_candidate_thumb_owner);self.set_candidates.clear()
+        role={1:'finished',2:'ordinary_jpeg'}.get(self.set_candidate_filter.currentIndex())
+        pool=self.collections.available_candidates(self.album,self.assets,role=role)
+        self.set_candidate_assets=pool
+        for asset in pool:
+            label=Path(asset['path']).name+('　成片' if asset['role']=='finished' else '　精选保护' if asset['protected'] else '')
+            item=QListWidgetItem(label);item.setData(Qt.ItemDataRole.UserRole,asset['id']);self.set_candidates.addItem(item)
+        self.load_visible_thumbnails()
+
+    def update_set_slot_info(self):
+        item=self.set_grid.currentItem()
+        if item:self.set_grid.setToolTip(f"当前操作位置：第 {item.data(Qt.ItemDataRole.UserRole+1)+1} 张；首位必须成片。")
+
+    def generation_finished(self,result):
+        context=self.completion_context or self.current_context()
+        if self.context_matches(context,self.read_context):
+            self.refresh_sets()
+            if result.get('set_id'):self.set_picker.setCurrentIndex(self.set_picker.findData(result['set_id']))
+        self.status.setText(f"{context['album']}　图集 {result.get('count',0)}/{result.get('requested',0)} 张。"+result.get('message','完成'))
+
+    def generate_new_set(self):
+        if not self.album:return
+        service=self.collections;album=self.album;count=self.set_count.value();second=self.second_cover.isChecked()
+        self.run_task(lambda progress,control:service.create_and_generate(album,count,second,control),self.generation_finished,kind='自动生成图集')
+
+    def generate_set_mode(self,replace_unlocked):
+        set_id=self.selected_set()
+        if not set_id:return self.generate_new_set()
+        if self.set_is_busy(set_id):return
+        service=self.collections;count=self.set_count.value();second=self.second_cover.isChecked()
+        self.run_task(lambda progress,control:service.generate(set_id,count,second,replace_unlocked=replace_unlocked,control=control),
+                      self.generation_finished,kind='重做未锁定项' if replace_unlocked else '自动补齐空位',set_id=set_id)
+
+    def use_set_candidate(self):
+        item=self.set_candidates.currentItem();set_id,slot=self.set_item()
+        if not item or not set_id or self.set_is_busy(set_id):return
+        service=self.collections;aid=item.data(Qt.ItemDataRole.UserRole)
+        self.run_task(lambda progress,control:(service.replace(set_id,slot,aid) or {'message':'已替换并锁定'}),
+                      lambda result:self.refresh_sets(),kind='手动指定图集照片',set_id=set_id)
+
+    def preview_set_candidate(self):
+        item=self.set_candidates.currentItem()
+        if item:self.open_set_preview([a['id'] for a in self.set_candidate_assets],item.data(Qt.ItemDataRole.UserRole))
+
+    def preview_set_slot(self,item):
+        aid=item.data(Qt.ItemDataRole.UserRole)
+        if aid:self.open_set_preview([self.set_grid.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.set_grid.count()) if self.set_grid.item(i).data(Qt.ItemDataRole.UserRole)],aid)
+
+    def open_set_preview(self,ids,aid):
+        return self.open_preview(aid,ids,editable_ids=[])
+
+    def sync_review_cards(self,rows):
+        keep={self.compare.item(row).data(Qt.ItemDataRole.UserRole) for row in rows}
+        for aid,card in list(self.review_cards.items()):
+            if aid not in keep:
+                self.release_review_card(aid)
+        for aid in keep:
+            if aid in self.review_cards:continue
+            asset=self.asset_by_id[aid];item=self.review_items[aid]
+            if self.review_card_pool:
+                card=self.review_card_pool.pop();card.bind(asset,self.runtime,self.root,self.review_hints[aid])
+            else:
+                card=PhotoCard(asset,self.runtime,self.root,self.review_hints[aid])
+                card.previewRequested.connect(self.open_review_preview);card.decisionRequested.connect(self.review_photo_decide)
+                card.selectionRequested.connect(self.select_review_asset)
+            self.review_cards[aid]=card;self.compare.setItemWidget(item,self.review_card_widget(card))
+            card.show()
+        self.highlight_review_selection()
+
+    def release_review_card(self,aid):
+        card=self.review_cards.pop(aid)
+        if card.thumb_owner is not None:self.thumbnail_loader.cancel(card.thumb_owner)
+        card.hide();card.setParent(self.compare);self.compare.removeItemWidget(self.review_items[aid]);self.review_card_pool.append(card)
+
+    def review_card_widget(self,card):
+        card.set_compact();card.set_card_width(self.compare.gridSize().width()-CELL_GUTTER)
+        wrapper=QWidget();layout=QVBoxLayout(wrapper);layout.setContentsMargins(6,6,10,10);layout.setSpacing(0);layout.addWidget(card,0,Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignLeft)
+        return wrapper
+
+    def highlight_review_selection(self):
+        if not self.compare.count():return
+        for aid,card in self.review_cards.items():
+            selected=self.review_items[aid].isSelected()
+            if card.property('selected')!=selected:
+                card.setProperty('selected',selected)
+                card.image_button.setProperty('selected',selected);card.image_button.style().unpolish(card.image_button);card.image_button.style().polish(card.image_button)
+
+    def select_review_asset(self,aid):
+        item=self.review_items.get(aid)
+        if item:self.compare.setCurrentItem(item)
+
+    def relayout_thumbnail_grids(self):
+        zoom=self.thumbnail_slider.value()
+        for grid in (self.gallery,self.quality_grid,self.compare,self.set_grid,self.set_candidates):
+            width,height,image_height=card_geometry(max(70,min(120,round(zoom*.45))) if grid is self.set_candidates else zoom)
+            size=QSize(width+CELL_GUTTER,height+CELL_GUTTER)
+            if grid.gridSize()==size:continue
+            grid.setUpdatesEnabled(False)
+            try:
+                grid.setUniformItemSizes(True);grid.setWordWrap(False);grid.setGridSize(size);grid.setIconSize(QSize(width-14,image_height));grid.setSpacing(0)
+                if grid is self.compare:
+                    for card in self.review_cards.values():card.set_card_width(width)
+                grid.doItemsLayout()
+            finally:grid.setUpdatesEnabled(True)
+            grid.viewport().update()
+
+    def capture_view_position(self):
+        if not self.assets or self.assets[0]['album']!=self.album:return None
+        position={'context':self.current_context(),'group':self.current_group(),'grids':{}}
+        for name in ('gallery','compare','quality_grid','set_grid'):
+            position['grids'][name]=capture_grid_position(getattr(self,name))
+        return position
+
+    def restore_view_position(self,position):
+        for name,state in position['grids'].items():
+            restore_grid_position(getattr(self,name),state)
+        self.update_gallery_selection()
+
+    def synchronize_open_viewers(self,key=None):
+        for dialog in self.findChildren(PhotoPreviewDialog):
+            if not dialog.isVisible():continue
+            if key is not None and key!=(dialog.store.path,dialog.album):continue
+            if dialog.store.path!=self.store.path or Path(dialog.root)!=self.root or dialog.album!=self.album:
+                dialog.synchronize(dialog.asset_ids);continue
+            ids=[aid for aid in dialog.asset_ids if aid in self.asset_by_id]
+            scope=getattr(dialog,'review_scope',None)
+            if scope=='similar':
+                group=next((g for g in self.group_data if dialog.current_id in group_members(g)),None)
+                if group:ids=[aid for aid in group_members(group) if aid in self.asset_by_id];dialog.context=decision_contexts(group,ids)
+            elif scope=='gallery' and getattr(dialog,'review_filter',None)==self.filter.currentText():ids=[a['id'] for a in self.gallery_assets()]
+            elif scope=='quality':ids=[row['id'] for row in self.filtered_quality()]
+            dialog.synchronize(ids)
+
+    def update_native_header(self):
+        task=self.last_photo_task
+        names={'ordinary':'普通照片','similar':'相似复核','quality':'废片筛查','pending':'待删复核','protected':'精选与成片'}
+        secondary=(self.review_screening_mode if task=='similar' else self.quality_screening_mode if task=='quality' else None)==SECONDARY
+        self.photo_title.setText(names[task]);self.screening_badge.setVisible(secondary)
+        self.strength_caption.setVisible(task=='similar' and not secondary);self.strength.setVisible(task=='similar' and not secondary)
+        self.issue_filter.setVisible(task=='quality');self.quality_filter.setVisible(task=='quality');self.quality_sensitivity.setVisible(task=='quality' and not secondary);self.gallery_selection.setVisible(task in {'ordinary','pending','protected'})
+        self.filter.setVisible(False)
+        group=self.current_group()
+        self.review_heading.setText((f"组{group['review_number']}的小组{group['split_number']}" if group.get('split_parent') else f"组{group['review_number']}") if group else '暂无分组')
+        self.group_actions.setEnabled(group is not None)
+        grid=self.compare if task=='similar' else self.quality_grid if task=='quality' else self.gallery
+        name={self.compare:'review_items',self.quality_grid:'quality_items',self.gallery:'gallery_items'}[grid]
+        items=getattr(self,name)
+        cached=self.photo_counts
+        if not cached or cached[0] is not items or cached[1] is not self.asset_by_id or cached[2]!=grid.count():
+            ids={grid.item(row).data(Qt.ItemDataRole.UserRole) for row in range(grid.count())}
+            counts={'保护':0,'保留':0,'待删':0,'未决定':0}
+            for aid in ids & self.asset_by_id.keys():
+                asset=self.asset_by_id[aid]
+                counts[self.photo_bucket(asset,asset['decision'])]+=1
+            cached=(items,self.asset_by_id,grid.count(),ids,counts)
+            self.photo_counts=cached
+        counts=cached[-1]
+        scope={'similar':'当前组','quality':'筛查结果','pending':'本轮复核'}.get(task,'当前列表')
+        group_info=''
+        if task=='similar' and group:
+            group_info=f"　第{group['split_number']}小组，共{group['split_total']}小组" if group.get('split_parent') else f"　第{group['review_number']}组，共{self.group_list.topLevelItemCount()}组"
+        detail='　'.join(f'{name} {count}' for name,count in counts.items())
+        self.photo_stats.setText(f'<div style="color:#EEEFF2;font-size:14px">{scope} {sum(counts.values())} 张{group_info}</div><div style="color:#9699A3;font-size:12px">{detail}</div>')
+
+    @staticmethod
+    def photo_bucket(asset, decision):
+        return '保护' if asset['protected'] else {'keep':'保留','delete':'待删','pending':'未决定'}[decision]
+
+    def split_group_at(self,row):
+        self.group_list.setCurrentRow(row)
+        self.split_review_group()
+
+    def decide_native_selection(self,state):
+        grid={0:self.gallery,1:self.compare,5:self.quality_grid}.get(self.tabs.currentIndex())
+        if grid is None:return
+        if not grid.selectedItems():
+            self.status.setText('请先选中要标记的缩略图');return
+        if self.tabs.currentIndex()==1:self.review_decide(state)
+        elif self.tabs.currentIndex()==5:self.quality_decide(state)
+        else:self.gallery_decide(state)
+
+    def scan_menu(self,point):
+        menu=QMenu(self);menu.addAction('重新分析',self.start_analysis);menu.addAction('筛查废片',self.start_quality)
+        menu.addAction('高强度二次筛查',self.start_secondary_screening);menu.addSeparator();menu.addAction('取消排队任务',self.clear_queued_tasks)
+        menu.exec(self.scan_button.mapToGlobal(point))
+
+    def photo_context_menu(self,grid,point):
+        item=grid.itemAt(point)
+        if not item:return
+        if not item.isSelected():grid.setCurrentItem(item)
+        menu=QMenu(grid);menu.addAction('查看大图',self.expand_current)
+        for text,state in (('保留','keep'),('标记待删','delete'),('撤销决定','pending')):menu.addAction(text,lambda state=state:self.decide_native_selection(state))
+        asset=self.asset_by_id.get(item.data(Qt.ItemDataRole.UserRole))
+        if asset and (asset['role']=='selected_jpeg' or (asset['role']=='ordinary_jpeg' and asset['logical_key'] in self.selected_keys)):
+            action=menu.addAction('移出精选',lambda:self.change_selection(asset,remove=True))
+            action.setEnabled(not self.photo_is_locked(asset))
+        elif asset and asset['role']=='ordinary_jpeg':
+            action=menu.addAction('加入精选',lambda:self.add_photo_to_selected(asset))
+            action.setEnabled(not self.photo_is_locked(asset))
+        if grid is self.gallery:menu.addSeparator();menu.addAction('加入图集…',self.add_to_set);menu.addAction('关联原片…',self.link_source)
+        menu.exec(grid.viewport().mapToGlobal(point))
+
+    def set_context_menu(self,point):
+        item=self.set_grid.itemAt(point)
+        if not item:return
+        self.set_grid.setCurrentItem(item)
+        member=self.native_set_members.get(item.data(Qt.ItemDataRole.UserRole+1))
+        if member is None:return
+        menu=QMenu(self.set_grid)
+        menu.addAction('解锁' if member['locked'] else '锁定',self.toggle_set_lock);menu.addAction('移出图集',self.remove_set_item);menu.addAction('向前移动',lambda:self.reorder_set(-1));menu.addAction('向后移动',lambda:self.reorder_set(1));menu.exec(self.set_grid.viewport().mapToGlobal(point))
+
+    def candidate_context_menu(self,point):
+        item=self.set_candidates.itemAt(point)
+        if item:self.set_candidates.setCurrentItem(item);menu=QMenu(self.set_candidates);menu.addAction('查看大图',self.preview_set_candidate);menu.exec(self.set_candidates.viewport().mapToGlobal(point))
+
+    def resizeEvent(self,event):
+        result=super().resizeEvent(event)
+        if self.native_ready:
+            self.content_layout.setContentsMargins(18 if self.width()<=1000 else 26,23,18 if self.width()<=1000 else 26,14)
+            self.thumb_caption.setVisible(self.width()>850);self.thumbnail_slider.setVisible(self.width()>850)
+        return result
+
+    def save_layout(self):
+        self.save_setting('panel_widths',[self.main_splitter.sizes()[0],self.native_review_splitter.sizes()[0]])

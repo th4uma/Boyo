@@ -5,7 +5,7 @@ from . import __version__
 
 
 APP_NAME = "Boyo"
-APP_TITLE = f"{APP_NAME} · 本地照片整理 {__version__}"
+APP_TITLE = f"{APP_NAME} {__version__}"
 ICON_PATH = Path(__file__).with_name("assets") / "boyo.svg"
 
 

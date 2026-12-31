@@ -6,7 +6,6 @@ import os
 import time
 import stat as statmod
 from types import SimpleNamespace
-from collections import defaultdict
 from pathlib import Path
 
 

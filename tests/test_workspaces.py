@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from PIL import Image
 from PySide6.QtCore import Qt,QPoint,QSize
-from PySide6.QtWidgets import QApplication,QLineEdit,QPushButton,QListWidget,QStyle,QStyleOptionViewItem,QWidget,QLabel
+from PySide6.QtWidgets import QApplication,QLineEdit,QPushButton,QListWidget,QMessageBox,QStyle,QStyleOptionViewItem,QWidget,QLabel
 from PySide6.QtTest import QTest
 from boyo.browser_widgets import visible_rows,QuietItemDelegate
 
@@ -26,6 +26,7 @@ from boyo.photo_widgets import PhotoPreviewDialog
 from boyo.scanner import Scanner
 from boyo.store import Store
 from boyo.tasks import Control
+from boyo.thumbnail_loader import ThumbnailLoader
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -54,12 +55,264 @@ class WorkspaceTests(unittest.TestCase):
         self.release.set();self.window.clear_queued_tasks()
         if self.window.thread:self.window.cancel();self.wait(lambda:self.window.thread is None)
         for dialog in self.dialogs:dialog.close();dialog.deleteLater()
-        self.window.close();self.window.deleteLater();self.app.processEvents();self.tmp.cleanup()
+        self.window.close()
+        self.window.settings_writer.pool.shutdown(wait=True)
+        self.window.decision_pool.shutdown(wait=True)
+        self.window.thumbnail_loader.pool.waitForDone(2000)
+        self.app.processEvents()
+        self.window.thumbnail_loader.writes.clear()
+        self.window.thumbnail_loader.cache_pool.waitForDone(2000)
+        self.window.deleteLater();self.app.processEvents();self.tmp.cleanup()
 
     def blocking(self,progress,control):
         while not self.release.wait(.01):
             if control.cancel.is_set():return {'cancelled':True}
         return {'complete':True}
+
+    def test_album_read_keeps_current_decisions_available_and_discards_superseded_results(self):
+        window=self.window;window.asynchronous=True;window.show();self.app.processEvents()
+        started=threading.Event();read=self.store.assets
+        def slow(album):
+            if album=='B':started.set();self.release.wait(5)
+            return read(album)
+        with patch.object(self.store,'assets',side_effect=slow):
+            window.album_picker.setCurrentText('B');self.wait(started.is_set)
+            self.assertEqual(window.album,'A');self.assertTrue(window.tabs.isEnabled())
+            window.submit_decisions({self.ids['2']:'keep'},'manual');self.wait(lambda:not window.saving_decisions)
+            window.album_picker.setCurrentText('A');self.release.set();self.wait(lambda:window.read_context is None)
+        self.assertEqual(window.album,'A');self.assertEqual(window.asset_by_id[self.ids['2']]['decision'],'keep')
+        self.assertEqual(self.store.asset(self.ids['2'])['decision'],'keep')
+
+    def test_clear_marks_clears_all_current_album_photos_and_preserves_protection_and_learning(self):
+        protected=self.ids['4'];self.store.execute('UPDATE assets SET protected=1 WHERE id=?',(protected,))
+        finished=next(a['id'] for a in self.store.assets('A') if a['role']=='finished')
+        other=next(a['id'] for a in self.store.assets('B') if a['role']=='ordinary_jpeg')
+        self.store.decide_many({self.ids['2']:'keep',self.ids['3']:'delete',protected:'keep',finished:'keep',other:'keep'},'manual')
+        feedback=self.store.rows('SELECT * FROM feedback');events=self.store.rows('SELECT * FROM feedback_events')
+        self.window.refresh();self.window.show();self.app.processEvents()
+        preview=self.window.open_preview(protected,list(self.ids.values()));self.dialogs.append(preview)
+        with patch('boyo.gui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes) as question,patch.object(self.window,'refresh',side_effect=AssertionError('no full reload')):
+            self.window.clear_marks_button.click();self.wait(lambda:not self.window.saving_decisions)
+        self.assertIn('全部6张照片',question.call_args.args[2])
+        self.assertTrue(all(a['decision']=='pending' for a in self.store.assets('A')))
+        self.assertTrue(all(a['decision']=='pending' for a in self.window.assets))
+        self.assertEqual(self.store.asset(protected)['protected'],1);self.assertEqual(self.store.asset(other)['decision'],'keep')
+        self.assertEqual(self.store.rows('SELECT * FROM feedback'),feedback);self.assertEqual(self.store.rows('SELECT * FROM feedback_events'),events)
+        self.assertFalse(any(r['asset_id'] in self.window.asset_by_id for r in self.store.rows('SELECT * FROM reviews')))
+        self.assertIn('未决定',preview.state.text());self.assertIn('保护',preview.state.text())
+        from boyo.group_navigation import META
+        self.assertEqual(self.window.group_list.item(0).data(0,META)['done'],0)
+
+    def test_clear_marks_follows_pending_saves_and_stays_with_the_original_album(self):
+        expected={a['id']:a['decision'] for a in self.store.assets('B')}
+        self.window.decision_pool.submit(lambda:self.release.wait(5))
+        self.window.submit_decisions({self.ids['2']:'keep',self.ids['3']:'delete'},'manual')
+        with patch('boyo.gui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):self.window.clear_marks()
+        self.window.album_picker.setCurrentText('B');self.release.set();self.wait(lambda:not self.window.saving_decisions)
+        self.assertEqual(self.window.album,'B')
+        self.assertTrue(all(a['decision']=='pending' for a in self.store.assets('A')))
+        self.assertEqual({a['id']:a['decision'] for a in self.window.assets},expected)
+
+    def test_clear_marks_survives_an_older_album_read_and_can_be_cancelled(self):
+        aid=self.ids['2'];self.store.decide([aid],'keep','manual');self.window.refresh()
+        with patch('boyo.gui.QMessageBox.question',return_value=QMessageBox.StandardButton.Cancel):self.window.clear_marks()
+        self.assertEqual(self.store.asset(aid)['decision'],'keep')
+        started=threading.Event();read=self.store.assets;self.window.asynchronous=True
+        def slow(album):
+            assets=read(album);started.set();self.release.wait(5);return assets
+        with patch.object(self.store,'assets',side_effect=slow):
+            self.window.refresh();self.wait(started.is_set)
+            with patch('boyo.gui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):self.window.clear_marks()
+            self.wait(lambda:not self.window.saving_decisions);self.release.set();self.wait(lambda:self.window.read_context is None)
+        self.assertEqual(self.window.asset_by_id[aid]['decision'],'pending')
+
+    def test_failed_clear_marks_reports_its_album_after_navigation_and_preserves_decisions(self):
+        aid=self.ids['2'];self.store.decide([aid],'keep','manual');self.window.refresh()
+        self.window.decision_pool.submit(lambda:self.release.wait(5))
+        with patch('boyo.gui.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes),patch.object(self.store,'clear_marks',side_effect=OSError('保存失败')):
+            self.window.clear_marks();self.window.album_picker.setCurrentText('B')
+            self.release.set();self.wait(lambda:not self.window.saving_decisions)
+        self.assertEqual(self.store.asset(aid)['decision'],'keep')
+        self.assertIn('A标记未清除',self.window.status.text());self.assertIn('保存失败',self.window.status.text())
+
+    def test_delayed_refresh_preserves_a_decision_saved_after_the_read_started(self):
+        window=self.window;window.asynchronous=True;started=threading.Event();read=self.store.assets
+        def slow(album):
+            assets=read(album);started.set();self.release.wait(5);return assets
+        with patch.object(self.store,'assets',side_effect=slow):
+            window.refresh();self.wait(started.is_set)
+            window.submit_decisions({self.ids['2']:'delete'},'manual');self.wait(lambda:not window.saving_decisions)
+            self.release.set();self.wait(lambda:window.read_context is None)
+        self.assertEqual(window.asset_by_id[self.ids['2']]['decision'],'delete')
+        self.assertEqual(self.store.asset(self.ids['2'])['decision'],'delete')
+
+    def test_pending_album_read_includes_decisions_saved_by_its_existing_preview(self):
+        window=self.window;window.asynchronous=True;started=threading.Event();read=self.store.assets
+        aid=next(a['id'] for a in read('B') if a['role']=='ordinary_jpeg')
+        def slow(album):
+            assets=read(album)
+            if album=='B':started.set();self.release.wait(5)
+            return assets
+        with patch.object(self.store,'assets',side_effect=slow):
+            window.album_picker.setCurrentText('B');self.wait(started.is_set)
+            target={**window.current_context(),'album':'B'}
+            window.submit_decisions({aid:'delete'},'manual',target=target);self.wait(lambda:not window.saving_decisions)
+            self.release.set();self.wait(lambda:window.read_context is None)
+        self.assertEqual(window.album,'B');self.assertEqual(window.asset_by_id[aid]['decision'],'delete')
+
+    def test_pending_album_read_restarts_after_its_file_task_finishes(self):
+        window=self.window;window.asynchronous=True;started=threading.Event();read=self.store.assets
+        aid=next(a['id'] for a in read('B') if a['role']=='ordinary_jpeg')
+        def slow(album):
+            assets=read(album)
+            if album=='B':started.set();self.release.wait(5)
+            return assets
+        with patch.object(self.store,'assets',side_effect=slow):
+            window.album_picker.setCurrentText('B');self.wait(started.is_set)
+            def changed(progress,control):
+                self.store.execute('UPDATE assets SET present=0 WHERE id=?',(aid,));return {}
+            window.run_task(changed,kind='执行文件清单',context={**window.current_context(),'album':'B'});self.wait(lambda:window.thread is None)
+            self.release.set();self.wait(lambda:window.read_context is None)
+        self.assertEqual(window.album,'B');self.assertNotIn(aid,window.asset_by_id)
+
+    def test_old_album_completion_cannot_replace_the_album_being_opened(self):
+        window=self.window;window.asynchronous=True;started=threading.Event();read=self.store.assets
+        def slow(album):
+            if album=='B':started.set();self.release.wait(5)
+            return read(album)
+        with patch.object(self.store,'assets',side_effect=slow):
+            window.album_picker.setCurrentText('B');self.wait(started.is_set)
+            window.run_task(lambda progress,control:{},kind='重新分析');self.wait(lambda:window.thread is None)
+            self.assertEqual(window.read_context['album'],'B')
+            self.release.set();self.wait(lambda:window.read_context is None)
+        self.assertEqual(window.album,'B');self.assertEqual(window.album_picker.currentText(),'B')
+
+    def test_workspace_read_keeps_visible_photos_bound_to_the_original_database(self):
+        root=self.root/'other';(root/'C/jpg').mkdir(parents=True)
+        Image.new('RGB',(80,60),'blue').save(root/'C/jpg/1.JPG')
+        store=Store(self.runtime.database(root));Scanner(store,root).scan(root/'C')
+        started=threading.Event();read=Store.assets;window=self.window;window.asynchronous=True
+        def slow(target,album):
+            if target.path==store.path:started.set();self.release.wait(5)
+            return read(target,album)
+        with patch('boyo.gui.QFileDialog.getExistingDirectory',return_value=str(root)),patch.object(Store,'assets',slow):
+            window.choose_workspace();self.wait(started.is_set)
+            self.assertEqual(window.store.path,self.store.path);self.assertEqual(window.root,self.root)
+            window.submit_decisions({self.ids['2']:'keep'},'manual');self.wait(lambda:not window.saving_decisions)
+            self.release.set();self.wait(lambda:window.read_context is None)
+        self.assertEqual(window.store.path,store.path);self.assertEqual(window.album,'C')
+        self.assertEqual(self.store.asset(self.ids['2'])['decision'],'keep')
+        self.assertTrue(all(a['decision']=='pending' for a in store.assets('C')))
+
+    def test_empty_workspace_removes_the_previous_workspace_photos(self):
+        root=self.root/'empty';root.mkdir();window=self.window;window.asynchronous=True
+        with patch('boyo.gui.QFileDialog.getExistingDirectory',return_value=str(root)):window.choose_workspace()
+        self.wait(lambda:window.read_context is None)
+        self.assertEqual(window.root,root.resolve());self.assertIsNone(window.album)
+        self.assertEqual(window.gallery.count(),0);self.assertEqual(window.group_list.count(),0)
+        self.assertEqual(window.asset_by_id,{})
+
+    def test_unopened_views_are_loaded_when_the_user_enters_them(self):
+        window=self.window
+        with patch.object(window,'refresh_sets',wraps=window.refresh_sets) as sets,patch.object(window,'refresh_learning',wraps=window.refresh_learning) as learning,patch.object(window,'refresh_journal',wraps=window.refresh_journal) as history:
+            window.refresh();sets.assert_not_called();learning.assert_not_called();history.assert_not_called()
+            window.workspaces.setCurrentIndex(2);self.assertEqual(sets.call_count,1)
+            window.workspaces.setCurrentIndex(0);window.workspaces.setCurrentIndex(2);self.assertEqual(sets.call_count,1)
+            window.open_settings();self.assertEqual(learning.call_count,1);window.settings_dialog.close()
+            window.workspaces.setCurrentIndex(1);window.file_navigation.setCurrentRow(2);self.assertEqual(history.call_count,1)
+
+    def test_reused_review_card_marks_its_new_photo_after_group_switch(self):
+        window=self.window;window.show();window.photo_navigation.setCurrentRow(1);self.app.processEvents()
+        group=dict(id='other',keep=self.ids['4'],members=[self.ids['4'],self.ids['5']],candidates=[dict(id=self.ids['5'])])
+        self.store.execute('INSERT INTO groups VALUES (?,?,?)',('other','A',json.dumps(group)));window.refresh()
+        old=set(window.review_cards.values());row=next(i for i,g in enumerate(window.group_data) if g['id']=='other')
+        window.group_list.setCurrentRow(row);self.app.processEvents()
+        self.assertTrue(old.intersection(window.review_cards.values()))
+        card=window.review_cards[self.ids['5']];QTest.mouseClick(card.image_button,Qt.MouseButton.LeftButton)
+        window.review_delete_selection.click();self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(self.ids['5'])['decision'],'delete')
+        self.assertEqual(self.store.asset(self.ids['2'])['decision'],'pending')
+
+    def test_review_cards_are_reused_after_switching_through_a_smaller_group(self):
+        window=self.window;window.show();window.photo_navigation.setCurrentRow(1);self.app.processEvents()
+        group=dict(id='short',keep=self.ids['4'],members=[self.ids['4'],self.ids['5']],candidates=[dict(id=self.ids['5'])])
+        self.store.execute('INSERT INTO groups VALUES (?,?,?)',('short','A',json.dumps(group)));window.refresh()
+        original=next(i for i,g in enumerate(window.group_data) if g['id']=='original')
+        short=next(i for i,g in enumerate(window.group_data) if g['id']=='short')
+        window.group_list.setCurrentRow(original);self.app.processEvents();cards=set(window.review_cards.values())
+        for _ in range(4):
+            window.group_list.setCurrentRow(short);self.app.processEvents()
+            window.group_list.setCurrentRow(original);self.app.processEvents()
+            self.assertEqual(set(window.review_cards.values()),cards)
+            self.assertTrue(all(card.isVisible() for card in cards))
+
+    def test_thumbnail_scroll_keeps_shared_requests_and_prioritizes_the_new_screen(self):
+        loader=ThumbnailLoader();owner=loader.new_owner()
+        photos=[self.store.asset(self.ids[n]) for n in ('1','2','3')]
+
+        def seen(pix):
+            pass
+
+        with patch.object(loader,'start_next'):
+            loader.request_window(self.runtime,self.root,owner,[(a,seen) for a in photos[:2]])
+            first,shared=list(loader.requests.values())
+            self.assertEqual(first['asset']['id'],self.ids['1'])
+            loader.request_window(self.runtime,self.root,owner,[(photos[2],seen),(photos[1],seen)])
+            newest,retained=list(loader.requests.values())
+            self.assertEqual(newest['asset']['id'],self.ids['3'])
+            self.assertIs(retained,shared)
+            self.assertEqual(retained['callbacks'],[(owner,seen)])
+
+    def test_decision_gives_feedback_and_allows_navigation_while_database_is_busy(self):
+        window=self.window
+        entered,release=threading.Event(),threading.Event()
+        decide=self.store.decide_many
+        def blocked(*args,**kwargs):
+            entered.set();release.wait(3)
+            return decide(*args,**kwargs)
+        with patch.object(self.store,'decide_many',side_effect=blocked):
+            try:
+                window.submit_decisions({self.ids['2']:'keep'},'manual')
+                self.assertIn('正在保存',window.status.text())
+                self.assertTrue(entered.wait(1))
+                window.photo_navigation.setCurrentRow(3)
+                self.assertEqual(window.last_photo_task,'pending')
+                self.assertEqual(self.store.asset(self.ids['2'])['decision'],'pending')
+            finally:
+                release.set()
+                self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(self.ids['2'])['decision'],'keep')
+
+    def test_select_task_runs_before_interrupted_analysis_restarts(self):
+        window=self.window;order=[]
+        def analyze(progress,control):
+            order.append('analysis')
+            return self.blocking(progress,control)
+        def select(progress,control):
+            order.append('select');self.release.set()
+            return {}
+        window.run_task(analyze,kind='重新分析')
+        self.wait(lambda:order==['analysis'])
+        window.run_task(select,kind='加入精选')
+        self.wait(lambda:window.thread is None and not window.task_queue)
+        self.assertEqual(order,['analysis','select','analysis'])
+
+    def test_pending_page_is_built_once_per_entry(self):
+        window=self.window
+        with patch.object(window,'refresh_gallery',wraps=window.refresh_gallery) as refresh:
+            window.photo_navigation.setCurrentRow(3)
+            self.assertEqual(refresh.call_count,1)
+
+    def test_remove_selection_is_in_selected_photo_context_menu(self):
+        window=self.window;album=self.root/'A'
+        shutil.copy2(album/'jpg/2.JPG',album/'精选/jpg/2.JPG')
+        Scanner(self.store,self.root).scan(album);window.refresh();window.show();self.app.processEvents()
+        item=window.gallery_items[self.ids['2']]
+        with patch('boyo.gui.QMenu') as menu, patch.object(window,'change_selection') as action:
+            window.photo_context_menu(window.gallery,window.gallery.visualItemRect(item).center())
+            choose=next(call.args[1] for call in menu.return_value.addAction.call_args_list if call.args[0]=='移出精选')
+            choose()
+        action.assert_called_once_with(window.asset_by_id[self.ids['2']],remove=True)
 
     def seed_features(self):
         rows=[]
@@ -78,8 +331,8 @@ class WorkspaceTests(unittest.TestCase):
     def test_three_workspaces_and_user_defaults(self):
         self.assertEqual(self.window.workspaces.count(),3)
         self.assertFalse(self.window.tabs.tabBar().isVisible())
-        self.window.photo_navigation.setCurrentRow(1);self.assertEqual(self.window.review_stack.currentIndex(),1)
-        self.window.photo_navigation.setCurrentRow(2);self.assertEqual(self.window.quality_stack.currentIndex(),1)
+        self.window.show();self.window.photo_navigation.setCurrentRow(1);self.assertTrue(self.window.compare.isVisible())
+        self.window.photo_navigation.setCurrentRow(2);self.assertTrue(self.window.quality_grid.isVisible())
         self.assertFalse(self.window.settings['auto_advance'])
 
     def test_history_viewport_headers_and_real_rows_are_visible(self):
@@ -94,7 +347,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(window.journal.rowCount(),300);self.assertIn('300/625 条',window.history_summary.text());window.journal.setCurrentCell(7,0);selected=window.journal.item(7,0).text()
         window.history_more.click();self.assertEqual(window.journal.rowCount(),600);self.assertEqual(window.journal.item(window.journal.currentRow(),0).text(),selected)
         window.history_more.click();self.assertEqual(window.journal.rowCount(),625);self.assertTrue(window.history_more.isHidden())
-        window.album_picker.setCurrentText('B');self.app.processEvents();self.assertEqual(window.journal.rowCount(),0);self.assertEqual(window.history_stack.currentIndex(),1)
+        window.album_picker.setCurrentText('B');window.workspaces.setCurrentIndex(1);window.file_navigation.setCurrentRow(2);self.app.processEvents();self.assertEqual(window.journal.rowCount(),0);self.assertEqual(window.history_stack.currentIndex(),1)
         self.assertIn('0/0 条',window.history_summary.text());self.assertFalse(window.history_restore.isEnabled())
 
     def test_preference_entry_opens_visible_learning_details_with_real_counts(self):
@@ -109,7 +362,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch('boyo.learning_report.learning_report') as report:
             for _ in range(100):window.auto_learning.changed()
             report.assert_not_called()
-        self.assertFalse(window.learning_refresh_timer.isActive());self.assertIn('等待空闲',window.learning_status.text())
+        self.assertFalse(window.learning_refresh_timer.isActive());self.assertEqual(window.learning_status.text(),'偏好学习');self.assertIn('空闲',window.learning_status.toolTip())
 
     def test_all_photo_tasks_use_scroll_thumbnails_without_navigation_buttons(self):
         self.window.show();self.app.processEvents()
@@ -136,6 +389,7 @@ class WorkspaceTests(unittest.TestCase):
             for text,state in (('保留','keep'),('标记待删','delete'),('撤销决定','pending')):
                 button=next(b for b in window.native_gallery_footer.findChildren(QPushButton) if b.text()==text)
                 QTest.mouseClick(button,Qt.MouseButton.LeftButton)
+                self.wait(lambda:not window.saving_decisions)
                 self.assertEqual(self.store.asset(self.ids['2'])['decision'],state)
                 self.assertEqual(window.gallery.currentItem(),item)
         self.assertTrue((self.root/'A/jpg/2.JPG').exists())
@@ -148,8 +402,10 @@ class WorkspaceTests(unittest.TestCase):
         card=window.review_cards[self.ids['2']]
         QTest.mouseClick(card.image_button,Qt.MouseButton.LeftButton)
         QTest.mouseClick(window.review_keep_selection,Qt.MouseButton.LeftButton)
+        self.wait(lambda:not window.saving_decisions)
         self.assertEqual(self.store.asset(self.ids['2'])['decision'],'keep')
         QTest.mouseClick(window.review_delete_selection,Qt.MouseButton.LeftButton)
+        self.wait(lambda:not window.saving_decisions)
         self.assertEqual(self.store.asset(self.ids['2'])['decision'],'delete')
         self.assertEqual(self.store.asset(self.ids['3'])['decision'],'pending')
         self.assertEqual(self.store.asset(self.ids['1'])['decision'],'pending')
@@ -165,6 +421,7 @@ class WorkspaceTests(unittest.TestCase):
         for text,state in (('保留','keep'),('标记待删','delete'),('撤销决定','pending')):
             button=next(b for b in page.findChildren(QPushButton) if b.isVisible() and b.text()==text)
             QTest.mouseClick(button,Qt.MouseButton.LeftButton)
+            self.wait(lambda:not window.saving_decisions)
             self.assertEqual(self.store.asset(a['id'])['decision'],state)
             self.assertEqual(window.quality_grid.currentItem(),item)
         window.issue_filter.setCurrentIndex(4);self.assertEqual(window.quality_grid.count(),1)
@@ -249,12 +506,15 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_pending_rescue_stays_in_round_queue_and_reentry_rebuilds(self):
         window=self.window;window.apply_decisions({self.ids['2']:'delete',self.ids['3']:'delete'},'manual')
-        window.photo_navigation.setCurrentRow(3);self.assertEqual(window.gallery_sequence.ids,[self.ids['2'],self.ids['3']])
-        current=window.gallery_sequence.current_id;window.gallery_sequence.decide('keep')
-        self.assertEqual(window.gallery_sequence.current_id,current);self.assertEqual(len(window.gallery_sequence.ids),2)
+        window.photo_navigation.setCurrentRow(3)
+        self.assertEqual(window.pending_queue_ids,[self.ids['2'],self.ids['3']])
+        window.gallery.setCurrentRow(0);current=window.gallery.currentItem()
+        window.decide_current('keep')
+        self.wait(lambda:not window.saving_decisions)
+        self.assertIs(window.gallery.currentItem(),current);self.assertEqual(window.gallery.count(),2)
         self.assertIn('已救回',window.gallery.item(0).text());self.assertIn('待删 1 张',window.summary.text())
         window.photo_navigation.setCurrentRow(0);window.photo_navigation.setCurrentRow(3)
-        self.assertEqual(window.gallery_sequence.ids,[self.ids['3']])
+        self.assertEqual(window.pending_queue_ids,[self.ids['3']])
 
     def test_only_involved_logical_files_are_locked(self):
         window=self.window;window.run_task(self.blocking,kind='执行文件清单',locked_ids=[self.ids['2']])
@@ -321,7 +581,7 @@ class WorkspaceTests(unittest.TestCase):
         first=service.create('A');second=service.create('A');service.save_options(first,5,False);service.save_options(second,12,True)
         window.refresh_sets();window.set_picker.setCurrentIndex(window.set_picker.findData(second))
         self.assertEqual(window.set_count.value(),12);self.assertTrue(window.second_cover.isChecked());self.assertEqual(window.set_grid.count(),12)
-        self.assertTrue(window.fill_set_button.isEnabled());self.assertTrue(window.redo_set_button.isEnabled())
+        self.assertTrue(window.fill_set_action.isEnabled());self.assertTrue(window.redo_set_action.isEnabled())
         window.set_picker.setCurrentIndex(window.set_picker.findData(first))
         self.assertEqual(window.set_count.value(),5);self.assertFalse(window.second_cover.isChecked())
         service.drop(second);self.assertIsNone(self.store.one('SELECT * FROM set_options WHERE set_id=?',(second,)))
@@ -343,10 +603,10 @@ class WorkspaceTests(unittest.TestCase):
         sidecar=raw.with_suffix('.xmp');sidecar.write_text('edits',encoding='utf-8')
         Scanner(self.store,self.root).scan(self.root/'A');window.refresh()
         window.apply_decisions({self.ids['2']:'delete'},'manual');window.photo_navigation.setCurrentRow(3);window.show();self.app.processEvents()
-        self.assertFalse(window.gallery_actions.isVisible());self.assertTrue(window.delete_entry.isVisible())
+        self.assertFalse(window.native_gallery_footer.isVisible());self.assertTrue(window.delete_entry.isVisible())
         self.assertEqual([b.text() for b in window.delete_bar.findChildren(QPushButton)],['执行删除'])
         jpg_hash=sha256(self.root/'A/jpg/2.JPG')
-        with patch.object(PlanDialog,'exec',side_effect=AssertionError('unexpected modal')),patch('boyo.workspace_ui.QMessageBox.question',side_effect=AssertionError('unexpected confirmation')):
+        with patch.object(PlanDialog,'exec',side_effect=AssertionError('unexpected modal')),patch('boyo.gui.QMessageBox.question',side_effect=AssertionError('unexpected confirmation')):
             window.delete_entry.click();window.execute_delete();self.wait(lambda:window.thread is None)
         self.assertEqual(len(window.task_queue),0)
         self.assertFalse((self.root/'A/jpg/2.JPG').exists());self.assertFalse(raw.exists());self.assertFalse(sidecar.exists())
@@ -397,7 +657,7 @@ class WorkspaceTests(unittest.TestCase):
         shutil.copy2(self.root/'A/jpg/2.JPG',self.root/'A/精选/jpg/2.JPG')
         window=self.window;window.make_plan('fill_raw');self.wait(lambda:window.thread is None)
         raw.write_bytes(b'changed raw content')
-        with self.assertLogs(level='ERROR'),patch('boyo.workspace_ui.QMessageBox.warning',side_effect=AssertionError('unexpected modal')):
+        with self.assertLogs(level='ERROR'),patch('boyo.gui.QMessageBox.warning',side_effect=AssertionError('unexpected modal')):
             window.execute_inline_plan('fill_raw');self.wait(lambda:window.thread is None)
         panel=window.file_panels['fill_raw'];self.assertEqual(panel.record['state'],'error')
         self.assertIn('未完成',panel.summary.text());self.assertFalse((self.root/'A/精选/raw/2.ARW').exists())
@@ -469,14 +729,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(window.group_list.isVisible());self.assertIs(window.group_list.parentWidget(),window.native_review_splitter)
         window.group_list.setCurrentRow(1);self.assertEqual(window.current_group()['id'],'second')
         window.refresh();self.app.processEvents();self.assertEqual(window.current_group()['id'],'second')
-        self.assertLessEqual(window.group_list.geometry().right(),window.review_stack.geometry().left())
+        self.assertLessEqual(window.group_list.geometry().right(),window.compare.mapTo(window.native_review_splitter,window.compare.rect().topLeft()).x())
 
     def test_photo_statistics_use_only_current_list_and_disjoint_states(self):
         window=self.window;shutil.copy2(self.root/'A/jpg/1.JPG',self.root/'A/精选/jpg/1.JPG')
         Scanner(self.store,self.root).scan(self.root/'A');window.refresh();window.decisions_changed({self.ids['2']:'delete',self.ids['3']:'keep'})
         self.assertIn('当前列表 5 张',window.photo_stats.text());self.assertIn('保护 1',window.photo_stats.text());self.assertIn('保留 1',window.photo_stats.text());self.assertIn('待删 1',window.photo_stats.text());self.assertIn('未决定 2',window.photo_stats.text())
         window.photo_navigation.setCurrentRow(1)
-        self.assertIn('当前组 3 张',window.photo_stats.text());self.assertIn('第 1/1 组',window.photo_stats.text());self.assertIn('保护 1',window.photo_stats.text());self.assertIn('未决定 0',window.photo_stats.text())
+        self.assertIn('当前组 3 张',window.photo_stats.text());self.assertIn('第1组，共1组',window.photo_stats.text());self.assertIn('保护 1',window.photo_stats.text());self.assertIn('未决定 0',window.photo_stats.text())
         window.photo_navigation.setCurrentRow(3);self.assertIn('本轮复核 1 张',window.photo_stats.text())
         window.decisions_changed({self.ids['2']:'keep'});self.assertIn('本轮复核 1 张',window.photo_stats.text());self.assertIn('待删 0',window.photo_stats.text())
 
@@ -530,7 +790,9 @@ class WorkspaceTests(unittest.TestCase):
         changed=dict(id='new',keep=self.ids['2'],candidates=[dict(id=self.ids['4'])])
         self.store.execute('DELETE FROM groups WHERE album=?',('A',));self.store.execute('INSERT INTO groups VALUES (?,?,?)',('new','A',json.dumps(changed)));window.refresh()
         self.assertEqual(dialog.current_id,self.ids['2']);self.assertEqual(dialog.asset_ids,[self.ids['2'],self.ids['4']])
-        dialog.navigate(1);dialog.decide('keep');self.assertEqual(self.store.asset(self.ids['4'])['decision'],'keep')
+        dialog.navigate(1);self.wait(lambda:dialog.displayed_asset is not None and dialog.displayed_asset['id']==self.ids['4'])
+        dialog.decide('keep');self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(self.ids['4'])['decision'],'keep')
         (self.root/'A/jpg/4.JPG').unlink();Scanner(self.store,self.root).scan(self.root/'A');window.refresh()
         self.assertNotIn(self.ids['4'],dialog.asset_ids);self.assertEqual(len(window.group_data),0)
 
@@ -543,7 +805,8 @@ class WorkspaceTests(unittest.TestCase):
         window=self.window;cover=next(a for a in self.store.assets('A') if a['role']=='finished')
         set_id=window.collections.create('A');window.collections.add(set_id,cover['id'],slot=0);window.collections.add(set_id,self.ids['2'],slot=1)
         window.refresh_sets();window.apply_decisions({self.ids['2']:'delete'},'manual');window.execute_delete();self.wait(lambda:window.thread is None)
-        self.assertNotIn(self.ids['2'],window.asset_by_id);self.assertIn('已移出 1 张',window.set_summary.text())
+        window.workspaces.setCurrentIndex(2)
+        self.assertNotIn(self.ids['2'],window.asset_by_id);self.assertIn('已移出1张',window.set_summary.text())
         self.assertEqual(window.native_set_members[1]['present'],0)
 
     def test_native_refresh_does_not_start_analysis_or_touch_source_photos(self):
@@ -571,6 +834,7 @@ class WorkspaceTests(unittest.TestCase):
         shutil.copy2(self.root/'A/jpg/5.JPG',self.root/'A/精选/jpg/5.JPG')
         Scanner(self.store,self.root).scan(self.root/'A');self.window.refresh();self.window.photo_navigation.setCurrentRow(1)
         self.window.accept_group()
+        self.wait(lambda:not self.window.saving_decisions)
         self.assertEqual(self.store.asset(self.ids['2'])['decision'],'delete')
         self.assertEqual(self.store.asset(self.ids['4'])['decision'],'delete')
         self.assertEqual(self.store.asset(self.ids['3'])['decision'],'keep')
@@ -581,20 +845,70 @@ class WorkspaceTests(unittest.TestCase):
     def test_secondary_entry_finishes_refreshes_both_views_and_does_not_change_normal_settings(self):
         from boyo.screening import SECONDARY
         settings=dict(self.window.settings)
+        self.store.decide_many({self.ids['2']:'keep', self.ids['3']:'delete'}, 'manual')
+        other = next(a['id'] for a in self.store.assets('B') if a['role']=='ordinary_jpeg')
+        self.store.decide([other], 'delete', 'manual')
+        shutil.copy2(self.root/'A/jpg/5.JPG', self.root/'A/精选/jpg/5.JPG')
+        events = self.store.rows('SELECT * FROM feedback_events ORDER BY id')
         errors=[]
-        with patch.object(self.window,'show_error',side_effect=errors.append):
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(self.window,'show_error',side_effect=errors.append):
             self.window.start_secondary_screening()
             self.assertTrue(self.window.scan_button.isEnabled());self.assertTrue(self.window.album_picker.isEnabled())
             self.wait(lambda:self.window.thread is None,timeout=30)
         self.assertEqual(errors,[])
+        for aid in (self.ids['2'], self.ids['3']):
+            self.assertEqual(self.store.asset(aid)['decision'], 'pending')
+            self.assertIsNone(self.store.one('SELECT * FROM reviews WHERE asset_id=?', (aid,)))
+        self.assertEqual(self.store.asset(self.ids['5'])['decision'], 'keep')
+        self.assertTrue(self.store.asset(self.ids['5'])['protected'])
+        self.assertEqual(self.store.asset(other)['decision'], 'delete')
+        self.assertEqual(self.store.rows('SELECT * FROM feedback_events ORDER BY id'), events)
         result=json.loads(self.store.one('SELECT summary FROM analysis_runs WHERE album=?',('A',))['summary'])
         self.assertEqual(result['screening_mode'],SECONDARY)
+        self.assertEqual(result['quality']['total'], 4)
         self.assertEqual(self.window.quality_screening_mode,SECONDARY)
         self.assertEqual(self.window.settings.get('strength'),settings.get('strength'))
         self.assertEqual(self.window.settings.get('quality_sensitivity'),settings.get('quality_sensitivity'))
         self.assertNotIn('screening_mode',self.window.settings)
-        self.assertIn('二次筛查',self.window.photo_title.text())
+        self.assertEqual(self.window.screening_badge.text(),'二次筛查')
+        self.assertFalse(self.window.screening_badge.isHidden())
         self.assertIn('高强度二次筛查完成',self.window.status.text())
+        self.assertIn('已清空 2 张照片的标记',self.window.status.text())
+
+    def test_secondary_confirmation_cancel_preserves_marks_and_skips_task(self):
+        self.store.decide([self.ids['2']], 'delete', 'manual')
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Cancel) as confirm, \
+                patch.object(self.window,'run_task') as run:
+            self.window.start_secondary_screening()
+        self.assertEqual(confirm.call_args.args[-1], QMessageBox.StandardButton.Cancel)
+        run.assert_not_called()
+        self.assertEqual(self.store.asset(self.ids['2'])['decision'], 'delete')
+
+    def test_restarted_secondary_screening_clears_previous_marks_only_once(self):
+        aid = self.ids['2']
+        self.store.decide([aid], 'delete', 'manual')
+        self.window.refresh()
+        observed = []
+
+        def analyze(*args):
+            observed.append(self.store.asset(aid)['decision'])
+            if len(observed)==1:
+                return self.blocking(args[-2], args[-1])
+            return {'cancelled':False,'groups':0,'candidates':0,'quality_candidates':0}
+
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes), \
+                patch('boyo.analysis.analyze',side_effect=analyze), \
+                patch.object(self.window,'show_error') as error:
+            self.window.start_secondary_screening()
+            self.wait(lambda:observed==['pending'] and self.window.asset_by_id[aid]['decision']=='pending')
+            self.window.submit_decisions({aid:'keep'}, 'manual')
+            self.wait(lambda:not self.window.saving_decisions)
+            self.window.run_task(lambda *_:{},kind='加入精选')
+            self.wait(lambda:len(observed)==2 and self.window.thread is None)
+        error.assert_not_called()
+        self.assertEqual(observed, ['pending', 'keep'])
+        self.assertEqual(self.store.asset(aid)['decision'], 'keep')
 
     def test_secondary_adoption_rejects_a_reference_changed_on_disk_without_a_rescan(self):
         from boyo.screening import SECONDARY
@@ -602,6 +916,7 @@ class WorkspaceTests(unittest.TestCase):
         self.store.execute('UPDATE groups SET data=? WHERE id=?',(json.dumps(group),'original'))
         Image.new('RGB',(150,90),'orange').save(self.root/'A/jpg/1.JPG')
         self.window.refresh();self.window.accept_group()
+        self.wait(lambda:not self.window.saving_decisions)
         self.assertTrue(all(self.store.asset(self.ids[n])['decision']=='pending' for n in ('2','3')))
 
     def test_secondary_group_with_all_keeps_has_enabled_adoption_and_reaffirmation_still_wins(self):
@@ -613,6 +928,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(self.window.adopt_button.isEnabled())
         self.window.review_photo_decide(self.ids['2'],'keep')
         self.window.adopt_button.click()
+        self.wait(lambda:not self.window.saving_decisions)
         self.assertEqual(self.store.asset(self.ids['2'])['decision'],'keep')
         self.assertEqual(self.store.asset(self.ids['3'])['decision'],'delete')
         self.assertFalse(self.window.adopt_button.isEnabled())
@@ -622,7 +938,8 @@ class WorkspaceTests(unittest.TestCase):
         def work(*args):
             self.blocking(args[-2],args[-1])
             return {'cancelled':False,'groups':0,'candidates':0,'quality_candidates':0}
-        with patch('boyo.analysis.analyze',side_effect=work),patch.object(self.window,'show_error',side_effect=errors.append):
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.StandardButton.Yes), \
+                patch('boyo.analysis.analyze',side_effect=work),patch.object(self.window,'show_error',side_effect=errors.append):
             self.window.start_secondary_screening()
             self.window.workspaces.setCurrentIndex(2)
             self.release.set();self.wait(lambda:self.window.thread is None)
@@ -632,17 +949,21 @@ class WorkspaceTests(unittest.TestCase):
     def test_native_cards_are_uniform_and_sidebar_has_no_extra_allocation(self):
         window=self.window;Image.new('RGB',(60,160),'purple').save(self.root/'A/jpg/3.JPG');Scanner(self.store,self.root).scan(self.root/'A');window.refresh()
         window.resize(1000,760);window.show();self.app.processEvents();window.load_visible_thumbnails();self.app.processEvents()
-        self.assertEqual(window.native_content.x(),window.native_sidebar.width())
+        self.assertEqual(window.native_content.x(),window.native_sidebar.width()+window.main_splitter.handleWidth())
         sizes={(window.gallery.visualItemRect(window.gallery.item(i)).width(),window.gallery.visualItemRect(window.gallery.item(i)).height()) for i in range(window.gallery.count())}
         self.assertEqual(len(sizes),1);self.assertGreater(next(iter(sizes))[0],150)
 
     def test_review_footer_group_actions_keep_protection_and_only_mark_decisions(self):
         window=self.window;window.show();window.photo_navigation.setCurrentRow(1);self.app.processEvents()
-        self.assertEqual([b.text() for b in window.native_review_footer.findChildren(QPushButton) if b.isVisible()],['选中保留','选中待删','采纳本组有效建议','整组保留','整组待删'])
-        window.adopt_button.click();self.assertEqual(self.store.asset(self.ids['1'])['decision'],'keep');self.assertEqual(self.store.asset(self.ids['2'])['decision'],'delete')
-        window.group_keep_button.click();self.assertTrue(all(self.store.asset(self.ids[n])['decision']=='keep' for n in ('1','2','3')))
+        self.assertEqual([b.text() for b in window.native_review_footer.findChildren(QPushButton) if b.isVisible()],['采纳建议','整组保留','整组待删','保留所选','所选待删'])
+        self.assertTrue(window.adopt_button.isVisible())
+        window.adopt_button.click();self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(self.ids['1'])['decision'],'keep');self.assertEqual(self.store.asset(self.ids['2'])['decision'],'delete')
+        window.group_keep_action.click();self.wait(lambda:not window.saving_decisions)
+        self.assertTrue(all(self.store.asset(self.ids[n])['decision']=='keep' for n in ('1','2','3')))
         shutil.copy2(self.root/'A/jpg/2.JPG',self.root/'A/精选/jpg/2.JPG');Scanner(self.store,self.root).scan(self.root/'A');window.refresh()
-        current_group=window.current_group()['id'];window.group_delete_button.click()
+        current_group=window.current_group()['id'];window.group_delete_action.click()
+        self.wait(lambda:not window.saving_decisions)
         self.assertEqual(self.store.asset(self.ids['2'])['decision'],'keep');self.assertTrue(self.store.asset(self.ids['2'])['protected'])
         self.assertEqual([self.store.asset(self.ids[n])['decision'] for n in ('1','3')],['delete','delete'])
         self.assertEqual(self.store.asset(self.ids['4'])['decision'],'pending');self.assertEqual(window.current_group()['id'],current_group)
@@ -706,9 +1027,75 @@ class WorkspaceTests(unittest.TestCase):
         window=self.window;window.gallery.setCurrentRow(0);aid=self.ids['4']
         with patch('boyo.gui.PhotoPreviewDialog') as preview:
             preview.return_value.current_id=aid;window.expand_gallery(window.gallery.item(0))
+            preview.return_value.finished.connect.call_args.args[0]()
         self.assertEqual(window.gallery.currentItem().data(Qt.ItemDataRole.UserRole),aid)
         edit=QLineEdit(window);edit.show();window.show();edit.setFocus();self.app.processEvents()
         called=[];window.shortcut_action(lambda:called.append(True));self.assertEqual(called,[])
+
+    def test_multiple_preview_windows_leave_main_selection_and_shortcuts_available(self):
+        window=self.window;window.show()
+        ids=[self.ids[n] for n in ('1','2','3')]
+        first=window.open_preview(ids[0],ids);second=window.open_preview(ids[1],ids)
+        self.wait(lambda:first.displayed_asset is not None and second.displayed_asset is not None)
+        self.assertEqual(len(window.previews),2)
+        self.assertIsNone(QApplication.activeModalWidget())
+        self.assertEqual(first.windowModality(),Qt.WindowModality.NonModal)
+        self.assertTrue(first.windowFlags() & Qt.WindowType.WindowMinimizeButtonHint)
+        window.activateWindow();window.raise_();self.app.processEvents()
+        item=window.gallery_items[ids[2]];window.gallery.setCurrentItem(item)
+        window.decide_native_selection('keep');self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(ids[2])['decision'],'keep')
+        self.assertEqual(first.current_id,ids[0]);self.assertEqual(second.current_id,ids[1])
+        first.activateWindow();self.app.processEvents();QTest.keyClick(first,Qt.Key.Key_D)
+        self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(ids[0])['decision'],'delete')
+        self.assertEqual(self.store.asset(ids[1])['decision'],'pending')
+        first.close();self.app.processEvents()
+        self.assertEqual(len(window.previews),1);self.assertTrue(second.isVisible())
+        self.assertIs(window.gallery.currentItem(),item)
+
+    def test_preview_keeps_its_album_and_updates_other_windows_after_main_switches(self):
+        window=self.window;ids=[self.ids['1'],self.ids['2']]
+        first=window.open_preview(ids[0],ids);second=window.open_preview(ids[0],ids)
+        self.wait(lambda:first.displayed_asset is not None and second.displayed_asset is not None)
+        window.album_picker.setCurrentText('B')
+        self.assertEqual(first.current_id,ids[0]);self.assertEqual(second.current_id,ids[0])
+        first.keep_button.click();self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(ids[0])['decision'],'keep')
+        self.assertIn('保留',second.state.text())
+        self.assertTrue(all(a['decision']=='pending' for a in self.store.assets('B') if a['role']=='ordinary_jpeg'))
+        second.navigate(1);self.wait(lambda:second.displayed_asset is not None and second.displayed_asset['id']==ids[1])
+        second.delete_button.click();self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(ids[1])['decision'],'delete');self.assertEqual(window.album,'B')
+
+    def test_preview_saves_to_original_database_after_switching_workspace(self):
+        window=self.window;aid=self.ids['1'];dialog=window.open_preview(aid,[aid])
+        self.wait(lambda:dialog.displayed_asset is not None)
+        root=self.root/'other';(root/'C/jpg').mkdir(parents=True)
+        Image.new('RGB',(100,70),'orange').save(root/'C/jpg/new.JPG')
+        store=Store(self.runtime.database(root));Scanner(store,root).scan(root/'C')
+        with patch('boyo.gui.QFileDialog.getExistingDirectory',return_value=str(root)):window.choose_workspace()
+        dialog.keep_button.click();self.wait(lambda:not window.saving_decisions)
+        self.assertEqual(self.store.asset(aid)['decision'],'keep')
+        self.assertEqual(store.assets('C')[0]['decision'],'pending')
+        self.assertIn('保留',dialog.state.text())
+
+    def test_panel_widths_restore_on_reopen_and_survive_window_resize(self):
+        window=self.window;window.show();window.photo_navigation.setCurrentRow(1);self.app.processEvents()
+        window.main_splitter.moveSplitter(220,1);window.native_review_splitter.moveSplitter(310,1)
+        window.settings_writer.pool.submit(lambda:None).result(timeout=3)
+        saved=self.runtime.settings();self.assertEqual(saved['panel_widths'],[220,310])
+        other=MainWindow(self.store,self.runtime,self.root,saved)
+        try:
+            other.show();other.photo_navigation.setCurrentRow(1);self.app.processEvents()
+            self.assertEqual(other.main_splitter.sizes()[0],220)
+            self.assertEqual(other.native_review_splitter.sizes()[0],310)
+            other.resize(1600,950);self.app.processEvents()
+            self.assertEqual(other.main_splitter.sizes()[0],220)
+            self.assertEqual(other.native_review_splitter.sizes()[0],310)
+        finally:
+            other.close();other.settings_writer.pool.shutdown(wait=True);other.decision_pool.shutdown(wait=True)
+            other.deleteLater();self.app.processEvents()
 
 
 if __name__=='__main__':unittest.main()

@@ -9,14 +9,15 @@ from unittest.mock import patch
 from boyo.analysis import analyze
 from boyo.config import Runtime
 from boyo.fs import sha256
-from boyo.imaging import thumbnail_path
+from boyo.grouping import group_members, partition_review
+from boyo.imaging import FEATURE_VERSION, thumbnail_path
 from boyo.matching import find_neighbors
 from boyo.quality import assess,screen_quality
 from boyo.scanner import Scanner
 from boyo.screening import SECONDARY,SECONDARY_STRENGTH
 from boyo.store import Store
 from boyo.tasks import Control
-from boyo.vision import Matcher,is_duplicate
+from boyo.vision import Matcher,descriptor_path,is_duplicate
 from test_culling import scene
 
 
@@ -41,6 +42,34 @@ class SecondaryScreeningTests(unittest.TestCase):
         settings=dict(self.settings)
         if secondary:settings['screening_mode']=SECONDARY
         return analyze(self.store,self.runtime,self.root,'A',settings,progress or (lambda *a:None),control or Control())
+
+    def test_next_analysis_collapses_split_even_with_same_photo_signature(self):
+        self.seed()
+        first = self.album/'jpg/1.JPG'
+        for index in range(4,15):
+            shutil.copy2(first,self.album/'jpg'/f'{index}.JPG')
+        Scanner(self.store,self.root).scan(self.album)
+        assets = self.store.assets('A')
+        feature = {'phash':'0000000000000000','dhash':'0000000000000000','sha256':sha256(first),'quality':.5,'metrics':{}}
+        for asset in assets:
+            thumb = thumbnail_path(self.runtime,asset)
+            thumb.parent.mkdir(parents=True,exist_ok=True)
+            thumb.touch(); descriptor_path(thumb).touch()
+        self.store.save_features([(asset,feature) for asset in assets],FEATURE_VERSION)
+
+        removed = {asset['id'] for asset in assets[-4:]}
+        self.store.decide(removed,'delete','manual')
+        self.run_analysis()
+        [parent] = self.store.groups('A')
+        self.assertEqual(len(group_members(parent)),14)
+        self.assertTrue(self.store.set_review_parts('A',parent['id'],group_members(parent),partition_review(parent,{})))
+
+        self.assertFalse(self.run_analysis()['reused_groups'])
+        [remaining] = self.store.groups('A')
+        self.assertNotIn('review_parts',remaining)
+        self.assertEqual(set(group_members(remaining)),{asset['id'] for asset in assets}-removed)
+        self.assertTrue(all(self.store.asset(aid)['decision']=='delete' for aid in removed))
+        self.assertTrue(self.run_analysis()['reused_groups'])
 
     def test_previously_kept_duplicates_are_reconsidered_without_resetting_labels_or_feedback(self):
         ids=self.seed();self.store.decide(ids.values(),'keep','manual')

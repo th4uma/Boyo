@@ -10,9 +10,15 @@ from boyo.config import Runtime
 
 
 class StartupTests(unittest.TestCase):
+    def test_frozen_runtime_stays_next_to_the_executable(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(sys, 'frozen', True, create=True), \
+                patch.object(sys, 'executable', str(Path('portable/Boyo.exe').resolve())):
+            self.assertEqual(Runtime.default().home, Path('portable/local').resolve())
+
     def test_windows_entry_points_are_ascii_crlf(self):
         repo = Path(__file__).resolve().parents[1]
-        for name in ("run.cmd", "启动Boyo.cmd", "repair.cmd"):
+        for name in ("启动Boyo.cmd",):
             with self.subTest(script=name):
                 data = (repo / name).read_bytes()
                 data.decode("ascii")
@@ -22,7 +28,7 @@ class StartupTests(unittest.TestCase):
 
     def test_launcher_uses_repo_relative_local_environment(self):
         repo = Path(__file__).resolve().parents[1]
-        data = (repo / "run.cmd").read_text(encoding="ascii")
+        data = (repo / "启动Boyo.cmd").read_text(encoding="ascii")
         self.assertIn('set "BOYO_LOCAL=%~dp0..\\local"', data)
         self.assertIn('"%~dp0launcher.py"', data)
         self.assertIn('environment\\Scripts\\pythonw.exe', data)
@@ -55,6 +61,22 @@ class StartupTests(unittest.TestCase):
             self.assertEqual((local / 'environment/.boyo-location').read_text(encoding='utf-8').strip(), str(local))
             self.assertEqual(sentinel.read_text(encoding='utf-8'), 'existing packages')
 
+
+    def test_environment_preparation_does_not_read_library_registry(self):
+        repo = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location('boyo_portable_environment', repo / 'portable_env.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix='boyo-base-repair-') as folder:
+            base=Path(folder).resolve(); script=base/'repo/portable_env.py'
+            script.parent.mkdir(); local=base/'local'
+            with patch.object(module,'__file__',str(script)), patch.object(sys,'argv',[str(script)]), \
+                    patch.object(sys,'prefix',str(local/'python')), patch.object(sys,'pycache_prefix',None), \
+                    patch.dict(os.environ,{},clear=False), patch.object(module,'ensure') as ensure, \
+                    patch.object(module.subprocess,'run') as run:
+                module.main()
+                ensure.assert_called_once_with(local)
+                run.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

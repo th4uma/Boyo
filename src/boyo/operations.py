@@ -133,9 +133,10 @@ class Operations:
                 return False
         return True
 
-    def _save(self, album, kind, actions, warnings):
+    def _save(self, album, kind, actions, warnings, **details):
         plan = {"id": uuid.uuid4().hex, "album": album, "kind": kind, "created": time.time(),
-                "actions": actions, "warnings": warnings, 'timings': dict(self.timings), 'checks': self.checks}
+                "actions": actions, "warnings": warnings, 'timings': dict(self.timings), 'checks': self.checks,
+                **details}
         with self.store.connect() as db:
             if self.digest_writes:
                 db.executemany('INSERT OR REPLACE INTO digests VALUES (?,?,?,?)',self.digest_writes)
@@ -211,6 +212,130 @@ class Operations:
             actions.extend(bundle)
             self.checks.append({'asset_id':raw['id'],'path':raw['path'],'status':'孤立候选','detail':'；'.join(a['src']+' → '+a['dst'] for a in bundle)})
         return self._save(album, "orphan", actions, warnings)
+
+    def _selection_copies(self, jpg, assets):
+        src = Path(jpg['path'])
+        base = Path(jpg['album']) / '精选'
+        copies = [(jpg, (base / 'jpg' / src.name).as_posix())]
+        raws = self._unique_raws(assets).get(jpg['logical_key'], [])
+        if not raws:
+            return copies, ['未找到对应 RAW']
+        if len(raws) != 1:
+            return copies, ['RAW 配对不唯一']
+        raw = raws[0]
+        if not self._compatible(jpg, raw):
+            return copies, ['RAW 相机或拍摄时间不符，或元数据读取失败']
+        raw_dst = base / 'raw' / (src.stem + Path(raw['path']).suffix)
+        if any(Path(a['path']) != raw_dst for a in self.selected_raw_by_stem.get(jpg['stem'], [])):
+            return copies, ['精选目录已有不同格式的同名 RAW']
+        copies.append((raw, raw_dst.as_posix()))
+        sidecars = self._sidecars(raw, assets)
+        if len(sidecars) > 1:
+            return copies, ['XMP 配对不唯一']
+        if sidecars:
+            xmp = sidecars[0]
+            copies.append((xmp, raw_dst.with_suffix(Path(xmp['path']).suffix).as_posix()))
+        return copies, []
+
+    def _same_copy(self, target, item):
+        return (target.is_file() and target.stat().st_size == item['size']
+                and sha256(target, self.control) == item['sha256'])
+
+    def add_to_selected(self, album, asset, progress=None, control=None):
+        self.control, self.progress = control, progress
+        assets = self.inventory(album)
+        jpg = next((a for a in assets if a['id'] == asset['id']), None)
+        if (not jpg or jpg['role'] != 'ordinary_jpeg' or
+                any(jpg[k] != asset[k] for k in ('path', 'size', 'mtime_ns'))):
+            raise ValueError('原 JPG 已变化或移走，请重新选择照片')
+
+        copies, warnings = self._selection_copies(jpg, assets)
+        selection = self._snapshot(*copies[0], 'copy', '加入精选 JPG')
+        target = checked(self.root, selection['dst'])
+        already = target.exists()
+        if already and not self._same_copy(target, selection):
+            return {'selected': False, 'already': False, 'done': 0, 'warnings': ['精选 JPG 同名文件内容不同']}
+
+        actions = [] if already else [selection]
+        for source, dst in copies[1:]:
+            item = self._snapshot(source, dst, 'copy', '同步精选 RAW/XMP')
+            target = checked(self.root, dst)
+            if not target.exists():
+                actions.append(item)
+            elif not self._same_copy(target, item):
+                raw = source['role'] == 'ordinary_raw'
+                warnings.append(f"精选 {'RAW' if raw else 'XMP'} 同名文件内容不同")
+                if raw:
+                    break
+
+        result = {'done': 0}
+        if actions:
+            plan = self._save(album, 'add_selected', actions, warnings, selection=selection)
+            result = self.execute(plan['id'], progress, control, inventory=assets)
+        return {**result, 'selected': already or result['done'] > 0, 'already': already, 'warnings': warnings}
+
+    def remove_selected(self, album, asset, progress=None, control=None):
+        self.control, self.progress = control, progress
+        assets = self.inventory(album)
+        current = next((a for a in assets if a['id'] == asset['id']), None)
+        if not current or any(current[k] != asset[k] for k in ('path', 'size', 'mtime_ns')):
+            raise ValueError('照片已变化或移走，请重新选择')
+        if current['role'] == 'selected_jpeg':
+            jpg = current
+        elif current['role'] == 'ordinary_jpeg':
+            copies = [a for a in assets if a['role']=='selected_jpeg' and a['logical_key']==current['logical_key']]
+            if len(copies) != 1:
+                raise ValueError('请在精选与成片中右击要移出的精选副本')
+            jpg = copies[0]
+            original = self._snapshot(current, jpg['path'], 'copy', '')
+            if not self._same_copy(checked(self.root, jpg['path'], True), original):
+                raise ValueError('精选与原件内容不同，请直接右击要移出的精选副本')
+        else:
+            raise ValueError('请选择精选 JPG 或对应的普通 JPG')
+
+        occupied = set()
+        base = Path('已删除备份') / album / '精选'
+        selection = self._snapshot(jpg, self._target(base, Path(jpg['path']).name, occupied), 'move', '移出精选 JPG')
+        actions, warnings = [selection], []
+        raw, sidecars, warning = self._removable_raws(jpg, assets)
+        if raw: actions.extend(self._bundle_snapshots(raw, [raw,*sidecars], occupied, '移出精选联动 RAW/XMP'))
+        if warning: warnings.append(warning)
+        plan = self._save(album, 'remove_selected', actions, warnings, selection=selection)
+        result = self.execute(plan['id'], progress, control, inventory=assets)
+        return {**result, 'warnings': warnings}
+
+    def _removable_raws(self, jpg, assets):
+        others = [a for a in assets if a['role']=='selected_jpeg' and a['id']!=jpg['id']]
+        raws = self.selected_raw_by_stem.get(jpg['stem'], [])
+        if raws and not any(a['stem']==jpg['stem'] or a['logical_key']==jpg['logical_key'] for a in others):
+            if len(raws) == 1 and raws[0]['logical_key'] == jpg['logical_key']:
+                raw = raws[0]
+                sidecars = self._sidecars(raw, assets)
+                if len(sidecars) <= 1:
+                    return raw, sidecars, ''
+                return None, [], '精选 XMP 配对不唯一，已保留 RAW 和 XMP'
+            return None, [], '精选 RAW 配对不唯一或关联不同，已保留 RAW'
+        return None, [], ''
+
+    def _index_selected(self, plan, by_id, done):
+        if not done: return
+        jpg = by_id[plan['selection']['asset_id']]
+        album, key, stem = plan['album'], jpg['logical_key'], jpg['stem']
+        targets = []
+        for item in plan['actions'][:done]:
+            source = by_id[item['asset_id']]
+            stat = checked(self.root, item['dst'], True).stat()
+            role = {'ordinary_jpeg':'selected_jpeg', 'ordinary_raw':'selected_raw'}.get(source['role'], 'sidecar')
+            targets.append((album,item['dst'],stem,role,key,stat.st_size,stat.st_mtime_ns,source['metadata']))
+        with self.store.connect() as db:
+            db.executemany("""INSERT INTO assets(album,path,stem,role,logical_key,size,mtime_ns,metadata,decision,protected,present)
+                VALUES (?,?,?,?,?,?,?,?,'keep',1,1) ON CONFLICT(path) DO UPDATE SET
+                stem=excluded.stem,role=excluded.role,logical_key=excluded.logical_key,size=excluded.size,
+                mtime_ns=excluded.mtime_ns,metadata=excluded.metadata,decision='keep',protected=1,present=1""", targets)
+            db.executemany('INSERT OR REPLACE INTO digests VALUES (?,?,?,?)',
+                           [(entry[1],entry[5],entry[6],item['sha256']) for entry,item in zip(targets,plan['actions'])])
+            db.execute("UPDATE assets SET protected=1,decision='keep' WHERE album=? AND present=1 AND logical_key IN (?,?)",
+                       (album,key,f'{album}|{stem}'))
 
     def fill_selected_raws(self, album):
         assets = self.inventory(album)
@@ -339,13 +464,13 @@ class Operations:
                        updated["created"], "preview", json.dumps(updated, ensure_ascii=False)))
         return updated
 
-    def _validate_structure(self, plan, item, asset):
+    def _validate_structure(self, plan, item, asset, selected_targets=None):
         src, dst, album = Path(item["src"]), Path(item["dst"]), plan["album"]
         if item["action"] not in {"copy", "move"} or asset["album"] != album or asset["path"] != item["src"]:
             raise ValueError("清单来源无效")
         selected_cleanup=(plan['kind']=='fill_raw' and item['action']=='move' and self._selected_cleanup_asset(asset)
                           and dst.parent==Path(album)/'deleteraw')
-        if item["action"] == "move" and asset["protected"] and not selected_cleanup:
+        if item["action"] == "move" and asset["protected"] and not selected_cleanup and plan['kind']!='remove_selected':
             raise ValueError(f"照片已受保护：{item['src']}")
         kind = plan["kind"]
         if kind in {"delete", "orphan"}:
@@ -368,6 +493,18 @@ class Operations:
             selected=self.selected_by_stem.get(dst.stem.casefold(),[])
             if len(selected)!=1 or selected[0]['logical_key']!=asset['logical_key'] or not self._compatible(selected[0],asset):
                 raise ValueError('精选 JPG 的对应关系已变化，请重新检查补齐清单')
+        elif kind == 'add_selected':
+            if item['action'] != 'copy' or item['dst'] != selected_targets.get(asset['id']):
+                raise ValueError('精选复制来源或配对已变化，请重新加入精选')
+        elif kind == 'remove_selected':
+            selection = plan['selection']
+            if item['action']!='move': raise ValueError('精选移出清单无效')
+            if item == selection:
+                if asset['role']!='selected_jpeg' or dst.parent!=Path('已删除备份')/album/'精选':
+                    raise ValueError('精选 JPG 来源或备份位置不正确')
+            elif (asset['id'] not in selected_targets or src.parent!=Path(album)/'精选'/'raw'
+                  or dst.parent!=Path(album)/'deleteraw' or src.suffix.lower() not in RAW_EXTS | {'.xmp'}):
+                raise ValueError('精选 RAW/XMP 来源或备份位置不正确')
         elif kind in {"export","style_export"}:
             base = Path(album) / "图集"
             if item["action"] != "copy" or not dst.parent.is_relative_to(base) or src.suffix.lower() not in IMAGE_EXTS:
@@ -380,7 +517,7 @@ class Operations:
         else:
             raise ValueError("未知清单类型")
 
-    def execute(self, plan_id, progress=None, control=None):
+    def execute(self, plan_id, progress=None, control=None, *, inventory=None):
         from .protection_watch import ProtectionWatch
         row, plan = self.get_plan(plan_id)
         started = time.perf_counter()
@@ -388,7 +525,7 @@ class Operations:
             protection_walks=0,protection_reuses=0,total_ms=0)
         try:
             with ProtectionWatch(self.root/plan['album']) as watch:
-                result = self._execute(row,plan,progress,control,watch)
+                result = self._execute(row,plan,progress,control,watch,inventory)
         finally:
             metrics['total_ms'] = round((time.perf_counter()-started)*1000,2)
             logging.info('文件执行 %s/%s: %s',plan['album'],plan['kind'],metrics)
@@ -408,7 +545,7 @@ class Operations:
             self.execution_timings['protection_walks'] += 1
             self.execution_timings['protection_ms'] += round((time.perf_counter()-started)*1000,2)
 
-    def _execute(self, row, plan, progress, control, watch):
+    def _execute(self, row, plan, progress, control, watch, inventory=None):
         self.control, self.progress = control, progress
         plan_id = plan['id']
         if row["state"] != "preview":
@@ -419,9 +556,37 @@ class Operations:
             signature=[[item['slot'],item['asset_id']] for item in items]
             if not photo_set or photo_set['album']!=plan['album'] or photo_set['name']!=plan['set_name'] or signature!=plan['set_signature']:
                 raise ValueError('图集在检查后已改变，请在本页重新检查导出')
-        assets = self.inventory(plan["album"])
-        protection_stamp = self._execution_protection_stamp(plan["album"])
+        assets = self.inventory(plan["album"]) if inventory is None else inventory
+        moves = any(item['action']=='move' for item in plan['actions'])
+        protection_stamp = self._execution_protection_stamp(plan["album"]) if moves else []
         by_id = {a["id"]: a for a in assets}
+        selected_targets = None
+        if plan['kind'] == 'add_selected':
+            selection = plan['selection']
+            jpg = by_id.get(selection['asset_id'])
+            if (not jpg or jpg['role'] != 'ordinary_jpeg' or jpg['path'] != selection['src'] or
+                    any(jpg[k] != selection[k] for k in ('size', 'mtime_ns'))):
+                raise ValueError('原 JPG 已变化，请重新加入精选')
+            copies, _ = self._selection_copies(jpg, assets)
+            selected_targets = {a['id']: dst for a, dst in copies}
+            planned = {item['asset_id'] for item in plan['actions']}
+            if jpg['id'] not in planned:
+                dst = checked(self.root, selected_targets[jpg['id']])
+                if not self._same_copy(dst, selection):
+                    raise ValueError('精选 JPG 已变化，请重新加入精选')
+            if len(copies) == 3:
+                (raw, dst), (xmp, _) = copies[1:]
+                if xmp['id'] in planned and raw['id'] not in planned:
+                    copy = self._snapshot(raw, dst, 'copy', '同步精选 RAW/XMP')
+                    if not self._same_copy(checked(self.root, dst), copy):
+                        raise ValueError('精选 RAW 已变化，请重新同步 XMP')
+        elif plan['kind'] == 'remove_selected':
+            selection = plan['selection']
+            jpg = by_id.get(selection['asset_id'])
+            if not jpg or not plan['actions'] or plan['actions'][0] != selection:
+                raise ValueError('精选 JPG 已变化，请重新移出精选')
+            raw, sidecars, _ = self._removable_raws(jpg, assets)
+            selected_targets = {a['id'] for a in [raw,*sidecars]} if raw else set()
         occupied = set()
         for index,item in enumerate(plan["actions"]):
             if control and not control.checkpoint():
@@ -429,11 +594,11 @@ class Operations:
             asset = by_id.get(item["asset_id"])
             if not asset:
                 raise ValueError("源文件已移走，请重新生成清单")
-            self._validate_structure(plan, item, asset)
+            self._validate_structure(plan, item, asset, selected_targets)
             src, dst = checked(self.root, item["src"], True), checked(self.root, item["dst"])
             stat = src.stat()
             if progress:progress(0,len(plan['actions']),f"执行前内容校验 {index+1}/{len(plan['actions'])}")
-            if (stat.st_size, stat.st_mtime_ns) != (item["size"], item["mtime_ns"]) or ((item['action']=='move' or plan['kind']=='style_export') and self._execution_digest(src) != item["sha256"]):
+            if (stat.st_size, stat.st_mtime_ns) != (item["size"], item["mtime_ns"]):
                 raise ValueError(f"文件在预览后发生变化：{item['src']}")
             if dst.exists() or item["dst"].casefold() in occupied:
                 raise ValueError(f"目标已存在，拒绝覆盖：{item['dst']}")
@@ -451,10 +616,10 @@ class Operations:
             if control and not control.checkpoint():
                 error = "已取消，已完成的项目保留在操作记录中"
                 break
-            src, dst = checked(self.root, item["src"], True), checked(self.root, item["dst"])
             self.store.execute("INSERT INTO journal(plan_id,seq,src,dst,action,sha256,state) VALUES (?,?,?,?,?,?,?)",
                                (plan_id, seq, item["src"], item["dst"], item["action"], item.get('render_sha256',item["sha256"]), "intent"))
             try:
+                src, dst = checked(self.root, item["src"], True), checked(self.root, item["dst"])
                 # Recheck immediately before the individual operation too.
                 if item["action"] == "move":
                     if watch.unchanged():
@@ -487,7 +652,13 @@ class Operations:
                 progress(done, len(plan["actions"]), f"完成 {done}/{len(plan['actions'])}")
         state = "done" if error is None else "partial"
         self.store.execute("UPDATE plans SET state=? WHERE id=?", (state, plan_id))
-        self.inventory(plan["album"])
+        if plan['kind'] == 'add_selected':
+            self._index_selected(plan, by_id, done)
+        elif plan['kind'] == 'remove_selected' and done:
+            self.control = None
+            self.inventory(plan['album'])
+        elif plan['kind'] != 'remove_selected':
+            self.inventory(plan['album'])
         return {"done": done, "total": len(plan["actions"]), "state": state, "error": error}
 
     def _protection_stamp(self, album):

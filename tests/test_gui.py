@@ -35,13 +35,20 @@ class GuiTests(unittest.TestCase):
         self.window = MainWindow(self.store, self.runtime, self.root, self.runtime.settings())
 
     def tearDown(self):
-        self.window.close(); self.window.deleteLater(); self.app.processEvents()
+        self.window.close()
+        self.window.settings_writer.pool.shutdown(wait=True)
+        self.window.decision_pool.shutdown(wait=True)
+        self.window.thumbnail_loader.writes.clear()
+        self.window.thumbnail_loader.cache_pool.waitForDone(2000)
+        self.window.deleteLater(); self.app.processEvents()
         self.tmp.cleanup()
 
     def test_gallery_mark_changes_state_not_file(self):
         self.assertEqual(self.window.gallery.count(), 1)
         self.window.gallery.item(0).setSelected(True)
         self.window.gallery_decide("delete")
+        self.window.decision_pool.submit(lambda: None).result(timeout=3)
+        self.app.processEvents()
         self.assertTrue((self.root / "拍摄组/jpg/test.JPG").exists())
         self.assertEqual(self.store.assets("拍摄组")[0]["decision"], "delete")
 

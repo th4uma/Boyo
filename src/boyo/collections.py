@@ -14,6 +14,45 @@ class Collections:
     def __init__(self, store, root):
         self.store, self.root = store, Path(root)
 
+    def membership_names(self):
+        return self.store.rows('SELECT i.logical_key,s.name FROM set_items i JOIN photo_sets s ON s.id=i.set_id')
+
+    def member_counts(self):
+        return {row['set_id']: row['n'] for row in self.store.rows(
+            'SELECT set_id,COUNT(*) AS n FROM set_items GROUP BY set_id')}
+
+    def name_entry(self, set_id):
+        return self.store.one('SELECT name FROM photo_sets WHERE id=?', (set_id,))
+
+    def available_candidates(self, album, assets, *, role=None):
+        rows = self.store.rows('SELECT logical_key,content_hash FROM set_items')
+        used = {r['logical_key'] for r in rows}
+        used_hash = {r['content_hash'] for r in rows}
+        hashes = self.store.digest_snapshot(album)
+        eligible = {'ordinary_jpeg', 'selected_jpeg', 'finished', 'extra_image'}
+        return [a for a in assets if a['decision'] != 'delete' and a['role'] in eligible
+                and a['logical_key'] not in used
+                and hashes.get(a['path'], {}).get('sha256') not in used_hash
+                and (role is None or a['role'] == role)]
+
+    def add_batch(self, album, set_id, ids, control):
+        target=set_id or self.create(album)
+        try:
+            for aid in ids:
+                if not control.checkpoint():
+                    break
+                asset=self.store.asset(aid)
+                # Keep the cover position vacant until a finished photo is selected.
+                slots={a['slot'] for a in self.items(target)}
+                slot=next(i for i in range(0 if asset['role']=='finished' else 1,1000)
+                          if i not in slots)
+                self.add(target,aid,slot)
+            return {'set_id':target,'count':len(self.items(target)),'message':'手选照片已锁定'}
+        except Exception:
+            if not set_id and not self.items(target):
+                self.drop(target)
+            raise
+
     def create(self, album, name=None):
         count = self.store.one("SELECT COUNT(*) AS n FROM photo_sets WHERE album=?", (album,))["n"]
         set_id = uuid.uuid4().hex

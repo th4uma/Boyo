@@ -129,6 +129,21 @@ class Store:
         with self.connect() as db:
             return db.execute(sql, params).lastrowid
 
+    def analysis_summary(self, album):
+        return self.one('SELECT summary FROM analysis_runs WHERE album=?', (album,))
+
+    def journal_page(self, album, limit):
+        with self.connect() as db:
+            totals = {row['action']: row['n'] for row in db.execute(
+                'SELECT j.action,COUNT(*) AS n FROM journal j JOIN plans p ON p.id=j.plan_id WHERE p.album=? GROUP BY j.action', (album,))}
+            rows = [dict(row) for row in db.execute(
+                'SELECT j.* FROM journal j JOIN plans p ON p.id=j.plan_id WHERE p.album=? ORDER BY j.id DESC LIMIT ?', (album, limit))]
+        return totals, rows
+
+    def journal_source_asset(self, journal_id):
+        record = self.one('SELECT * FROM journal WHERE id=?', (journal_id,))
+        return self.one('SELECT id FROM assets WHERE path=?', (record['src'],)) if record else None
+
     def assets(self, album):
         return self.rows("SELECT * FROM assets WHERE album=? AND present=1 ORDER BY path", (album,))
 
@@ -143,6 +158,20 @@ class Store:
             FROM assets a LEFT JOIN reviews r ON r.asset_id=a.id
             WHERE a.album=? AND a.present=1''', (album,))
         return {str(a['id']): [a['size'],a['mtime_ns'],a['decision'],a['updated']] for a in rows}
+
+    def reset_review_marks(self, album):
+        scope = "album=? AND present=1 AND role='ordinary_jpeg' AND protected=0"
+        with self.connect() as db:
+            db.execute(f'DELETE FROM reviews WHERE asset_id IN (SELECT id FROM assets WHERE {scope})', (album,))
+            return db.execute(f"UPDATE assets SET decision='pending' WHERE {scope} AND decision IN ('keep','delete')", (album,)).rowcount
+
+    def clear_marks(self, album):
+        with self.connect() as db:
+            decisions = {row['id']: 'pending' for row in db.execute("""UPDATE assets SET decision='pending'
+                WHERE album=? AND present=1 AND decision IN ('keep','delete')
+                AND role IN ('ordinary_jpeg','selected_jpeg','finished','extra_image') RETURNING id""", (album,))}
+            db.executemany('DELETE FROM reviews WHERE asset_id=?', [(aid,) for aid in decisions])
+            return decisions
 
     def decide_many(self, decisions, context, source="manual"):
         if source not in {"manual", "adopt"}: raise ValueError("无效操作来源")
@@ -208,9 +237,17 @@ class Store:
             raise ValueError("请先从图集中移出这张图，再关联原片")
         self.execute("INSERT OR REPLACE INTO aliases VALUES (?,?)", (a["path"], source["logical_key"]))
 
-    def feature_snapshot(self, album, version=None):
-        rows = self.rows("""SELECT f.* FROM features f JOIN assets a ON a.path=f.path
-                            WHERE a.album=? AND f.size=a.size AND f.mtime_ns=a.mtime_ns""", (album,))
+    def feature_snapshot(self, album, version=None, *, asset_ids=None):
+        query = """SELECT f.* FROM features f JOIN assets a ON a.path=f.path
+                   WHERE a.album=? AND f.size=a.size AND f.mtime_ns=a.mtime_ns"""
+        if asset_ids is None:
+            rows = self.rows(query, (album,))
+        else:
+            ids = list(asset_ids)
+            rows = []
+            for start in range(0,len(ids),500):
+                part = ids[start:start+500]
+                rows.extend(self.rows(query+' AND a.present=1 AND a.id IN ('+','.join('?' for _ in part)+')', (album,*part)))
         return {r["path"]: json.loads(r["data"]) for r in rows if version is None or r["version"] == version}
 
     def digest_snapshot(self, album):
@@ -227,6 +264,17 @@ class Store:
 
     def groups(self, album):
         return [json.loads(r["data"]) for r in self.rows("SELECT data FROM groups WHERE album=? ORDER BY id", (album,))]
+
+    def set_review_parts(self, album, parent, members, parts):
+        from .grouping import group_members
+        with self.connect() as db:
+            row = db.execute('SELECT data FROM groups WHERE album=? AND id=?', (album,parent)).fetchone()
+            if not row: return False
+            group = json.loads(row['data'])
+            if not set(members).issubset(group_members(group)) or group.get('review_parts'): return False
+            group['review_parts'] = parts
+            return bool(db.execute('UPDATE groups SET data=? WHERE album=? AND id=? AND data=?',
+                                   (json.dumps(group),album,parent,row['data'])).rowcount)
 
     def quality_report(self,album):
         row=self.one('SELECT data FROM quality_runs WHERE album=?',(album,))

@@ -1,5 +1,4 @@
 """Repair a moved Windows environment offline, retaining installed packages."""
-import argparse
 import json
 import os
 import subprocess
@@ -55,9 +54,6 @@ for name in ('pip3', 'pip'+str(sys.version_info.major)+'.'+str(sys.version_info.
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--workspace', type=Path)
-    args = parser.parse_args()
     repo = Path(__file__).resolve().parent
     local = repo.parent / 'local'
     os.environ['BOYO_LOCAL'] = str(local)
@@ -67,15 +63,6 @@ def main():
         os.environ[key] = str(value)
     sys.pycache_prefix = str(local/'cache/pycache')
     ensure(local)
-    sys.path.insert(0, str(repo/'src'))
-    from boyo.config import Runtime
-    from boyo.portability import repair_workspace
-    runtime = Runtime(local)
-    runtime.prepare()
-    if args.workspace:
-        repair_workspace(runtime, args.workspace)
-    else:
-        runtime.settings()  # Relocation recognition runs once, using bounded photo probes.
 
 
 if __name__ == '__main__':

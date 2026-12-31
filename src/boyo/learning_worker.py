@@ -1,6 +1,5 @@
 """Isolated low-priority learner; no GUI, photo moves, or network requests."""
 import argparse
-import json
 import os
 import sys
 import time
@@ -34,15 +33,18 @@ class Budget:
                 self.trace('resumed')
 
     def read_commands(self,stream):
-        if stream is None: return
+        if stream is None and os.name!='nt':return
         try:
             if os.name=='nt':
                 # CRT _read holds stdin's descriptor lock while waiting. Library
                 # imports that query isatty(0) would then deadlock. Read the pipe
                 # handle directly so no Python/CRT stdio lock is held.
                 import ctypes,msvcrt
-                handle=msvcrt.get_osfhandle(stream.fileno())
                 kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+                kernel.GetStdHandle.argtypes=[ctypes.c_uint]
+                kernel.GetStdHandle.restype=ctypes.c_void_p
+                handle=msvcrt.get_osfhandle(stream.fileno()) if stream is not None else kernel.GetStdHandle(-10)
+                if not handle or handle==ctypes.c_void_p(-1).value:return
                 kernel.ReadFile.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_uint,
                                           ctypes.POINTER(ctypes.c_uint),ctypes.c_void_p]
                 buffer=ctypes.create_string_buffer(128); received=ctypes.c_uint()
@@ -96,7 +98,11 @@ def main():
     from .preferences import train
     from .settings_io import atomic_json
     try:
-        result=train(Store(args.database,regenerable=True),Runtime(args.home),args.root,Budget(),force=args.force)
+        store=Store(args.database,regenerable=True)
+        # Load training extensions before the Windows stdin reader only for populated libraries.
+        if store.one('SELECT 1 FROM feedback LIMIT 1'):
+            from sklearn import linear_model, model_selection, preprocessing
+        result=train(store,Runtime(args.home),args.root,Budget(),force=args.force)
         # Coefficients stay in the model file; only compact status crosses processes.
         result={k:v for k,v in result.items() if k not in {'rank','retention','quality'}}
     except Exception as exc:

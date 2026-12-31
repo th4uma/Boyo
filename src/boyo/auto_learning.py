@@ -1,7 +1,6 @@
 """Event-driven batching; this module never imports a training/vision library."""
 import json
 import logging
-import os
 import sys
 import time
 import uuid
@@ -85,7 +84,8 @@ class AutoLearning(QObject):
         for key,value in values.items(): env.insert(key,value)
         process.setProcessEnvironment(env)
         process.setProgram(sys.executable)
-        arguments=['-m','boyo.learning_worker','--database',str(store.path),'--home',str(runtime.home),
+        arguments=(['--learning-worker'] if getattr(sys,'frozen',False) else ['-m','boyo.learning_worker'])
+        arguments+=['--database',str(store.path),'--home',str(runtime.home),
                    '--root',str(self.owner.root),'--result',str(result)]
         if force: arguments.append('--force')
         process.setArguments(arguments)
