@@ -81,6 +81,11 @@ class FileWorkflow:
         return work
 
     @staticmethod
+    def reconcile_job(context):
+        service = Operations(context['store'], context['root'])
+        return lambda progress, control: service.reconcile_interrupted(context['album'], progress, control)
+
+    @staticmethod
     def restore_job(context, journal_id):
         service = Operations(context['store'], context['root'])
         return lambda progress, control: service.restore(journal_id)
@@ -98,5 +103,5 @@ class FileWorkflow:
                 operations.control, operations.progress = control, progress
                 plan = operations.export_styled_set(set_id, prepared)
                 result = operations.execute(plan['id'], progress, control)
-                return {**result, 'folder': plan['output_folder'], 'warnings': prepared['warnings']}
+                return {**result, 'folder': plan['output_folder'], 'warnings': prepared['warnings'], 'conflicts':plan['warnings']}
         return work

@@ -97,15 +97,26 @@ def open_workspace(runtime,workspace):
     return store
 
 def relocated_settings(runtime,settings):
+    catalog = read_binding(runtime)
+    workspace = settings.get('workspace')
+    if not workspace:
+        # A known existing library is evidence; the program directory is not.
+        entries = catalog['entries']
+        return {**settings, 'workspace': entries[0]['root']} if len(entries) == 1 else settings
+    if not isinstance(workspace, str) or not Path(workspace).is_absolute():
+        raise ValueError('图库设置不是有效的绝对路径，请检查原配置。')
     # Redirect exists only after explicit relocation or interrupted legacy migration.
-    redirect=read_binding(runtime).get('redirect')
-    if redirect and normalized(settings['workspace'])==normalized(redirect['old']):
-        return {**settings,'workspace':redirect['new']}
+    redirect = catalog.get('redirect')
+    if redirect and normalized(workspace) == normalized(redirect['old']):
+        return {**settings, 'workspace': redirect['new']}
     return settings
 
 def repair_workspace(runtime,workspace,*,previous=None,confirmed=False):
     if not confirmed:raise ValueError('必须确认选择的是原图库的新位置。')
-    old=Path(previous or runtime.settings()['workspace']).resolve()
+    old_root = previous or runtime.settings()['workspace']
+    if not old_root:
+        raise ValueError('没有原图库记录，不能重新定位。')
+    old = Path(old_root).resolve()
     new=Path(workspace).resolve(strict=True)
     if not new.is_dir():raise ValueError('图库目录不存在。')
     catalog=read_binding(runtime);original=_entry(catalog,old);database=database_for(runtime,old)
@@ -123,7 +134,7 @@ def repair_workspace(runtime,workspace,*,previous=None,confirmed=False):
     if redirect and normalized(redirect['new'])==normalized(old):
         try:
             saved=json.loads((runtime.home/'settings/settings.json').read_text(encoding='utf-8'))
-            if normalized(saved.get('workspace',old))==normalized(redirect['old']):prior=redirect['old']
+            if saved.get('workspace') and normalized(saved['workspace'])==normalized(redirect['old']):prior=redirect['old']
         except FileNotFoundError:pass
     catalog['redirect']={'old':prior,'new':str(new)}
     atomic_json(binding_path(runtime),catalog)

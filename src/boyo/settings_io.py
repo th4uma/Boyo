@@ -65,6 +65,8 @@ def atomic_json(path, value):
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=path.stem+"-", suffix=".tmp", dir=path.parent, delete=False) as stream:
             temporary = Path(stream.name)
             json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
         with _replace_lock:
             # Another process or antivirus can briefly hold a file open on
             # Windows. Retry only that class of error; permanent failures

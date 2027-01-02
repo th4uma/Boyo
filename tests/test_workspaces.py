@@ -12,13 +12,13 @@ from unittest.mock import patch
 
 from PIL import Image
 from PySide6.QtCore import Qt,QPoint,QSize
-from PySide6.QtWidgets import QApplication,QLineEdit,QPushButton,QListWidget,QMessageBox,QStyle,QStyleOptionViewItem,QWidget,QLabel
+from PySide6.QtWidgets import QApplication,QComboBox,QDialog,QLineEdit,QPushButton,QListWidget,QMessageBox,QStyle,QStyleOptionViewItem,QWidget,QLabel
 from PySide6.QtTest import QTest
 from boyo.browser_widgets import visible_rows,QuietItemDelegate
 
 from boyo.config import Runtime
 from boyo.collections import Collections
-from boyo.fs import sha256
+from boyo.fs import cached_digest,sha256
 from boyo.gui import MainWindow
 from boyo.operations import Operations
 from boyo.plan_dialog import PlanDialog
@@ -43,6 +43,7 @@ class WorkspaceTests(unittest.TestCase):
             Scanner(self.store,self.root).scan(self.root/album)
         self.ids={Path(a['path']).stem:a['id'] for a in self.store.assets('A') if a['role']=='ordinary_jpeg'}
         self.group={'id':'original','keep':self.ids['1'],'candidates':[{'id':self.ids[n],'phash_distance':2,'dhash_distance':2} for n in ('2','3')]}
+        self.group['evidence_stamps']={str(a['id']):[a['size'],a['mtime_ns']] for a in self.store.assets('A')}
         self.store.execute('INSERT INTO groups VALUES (?,?,?)',('original','A',json.dumps(self.group)))
         self.window=MainWindow(self.store,self.runtime,self.root,self.runtime.settings());self.release=threading.Event();self.dialogs=[]
 
@@ -445,9 +446,15 @@ class WorkspaceTests(unittest.TestCase):
         QTest.keyClick(dialog,Qt.Key.Key_Left);self.assertEqual(dialog.current_id,self.ids['1'])
         self.assertFalse(any(button.text() in {'适应窗口','原始分辨率','放大 +','缩小 −'} for button in dialog.findChildren(QPushButton) if button.isVisible()))
 
-    def test_selected_navigation_uses_focus_free_delegate(self):
+    def test_navigation_retains_native_delegate_and_supports_keyboard(self):
         self.assertIsInstance(self.window.photo_navigation.itemDelegate(),QuietItemDelegate)
-        self.assertEqual(self.window.workspaces.focusPolicy(),Qt.FocusPolicy.NoFocus)
+        self.assertEqual(self.window.workspaces.focusPolicy(),Qt.FocusPolicy.StrongFocus)
+        self.assertEqual(self.window.photo_navigation.focusPolicy(),Qt.FocusPolicy.StrongFocus)
+        self.window.show(); self.window.photo_navigation.setCurrentRow(0)
+        self.window.photo_navigation.setFocus();self.app.processEvents()
+        QTest.keyClick(self.window.photo_navigation,Qt.Key.Key_Down)
+        self.assertEqual(self.window.photo_navigation.currentRow(),1)
+        self.assertEqual(self.window.minimumWidth(),800)
 
     def test_review_columns_adapt_to_window_width_without_clipping_actions(self):
         ids=list(self.ids.values());group={**self.group,'members':ids,'candidates':[{'id':aid} for aid in ids[1:]]}
@@ -496,6 +503,61 @@ class WorkspaceTests(unittest.TestCase):
         work=queue.call_args.args[0];self.window.album_picker.setCurrentText('B')
         with patch('boyo.analysis.analyze',return_value={}) as analyze:work(lambda *args:None,Control())
         self.assertEqual(analyze.call_args.args[3],'A');self.assertIs(analyze.call_args.args[0],self.store)
+
+    def test_two_libraries_run_and_cancel_with_one_click(self):
+        window=self.window
+        with tempfile.TemporaryDirectory(prefix='boyo-independent-') as other:
+            root=Path(other)
+            second=Store(self.runtime.database(root))
+            a=window.current_context()
+            b=dict(a,store=second,root=root)
+            entered=[threading.Event(),threading.Event()]
+            ran_queued=threading.Event()
+            def worker(i):
+                def body(progress,control):
+                    entered[i].set()
+                    while not control.cancel.wait(.02):
+                        if self.release.is_set():break
+                    return {'cancelled':control.cancel.is_set()}
+                return body
+            self.assertTrue(window.run_task(worker(0),kind='执行文件清单',locked_ids=[self.ids['2']],context=a))
+            self.assertTrue(window.run_task(worker(1),kind='执行文件清单',locked_ids=[self.ids['3']],context=b))
+            self.wait(lambda:all(event.is_set() for event in entered))
+            self.assertEqual(len(window.tasks.running),2)
+            # An inactive window's nested previews still need its own file locks.
+            from boyo.photo_widgets import file_operation_locked
+            self.assertTrue(file_operation_locked(window,second,root,window.asset_by_id[self.ids['3']]))
+            self.assertFalse(file_operation_locked(window,second,root,window.asset_by_id[self.ids['2']]))
+            for target in (a,b):
+                window.run_task(lambda *_:ran_queued.set(),kind='后续任务',context=target)
+            self.assertEqual(len(window.task_queue),2)
+            window.pause()
+            self.assertTrue(window.thread.control.pause.is_set())
+            window.cancel_button.click()
+            self.wait(lambda:not window.tasks.running)
+            self.assertFalse(ran_queued.is_set())
+            self.assertFalse(window.task_queue)
+            window.run_task(lambda *_:ran_queued.set(),kind='新任务',context=a)
+            self.wait(lambda:ran_queued.is_set() and not window.tasks.running)
+
+    def test_cancel_during_hash_needs_no_dialog_but_concurrent_io_error_is_visible(self):
+        window=self.window
+        for fails in (False,True):
+            entered=threading.Event()
+            def job(progress,control):
+                entered.set()
+                if not control.cancel.wait(3):raise AssertionError('cancel not delivered')
+                if fails:raise OSError('磁盘读取失败')
+                return sha256(self.root/'A/jpg/1.JPG',control)
+            with patch.object(window,'show_error') as show_error:
+                window.run_task(job,kind='文件校验')
+                self.wait(entered.is_set)
+                window.cancel_button.click()
+                self.wait(lambda:not window.tasks.running)
+                if fails:show_error.assert_called_once_with('磁盘读取失败')
+                else:
+                    show_error.assert_not_called()
+                    self.assertIn('已取消',window.status.text())
 
     def test_queue_coalesces_same_read_and_is_bounded(self):
         window=self.window;window.run_task(self.blocking,kind='占位')
@@ -579,12 +641,78 @@ class WorkspaceTests(unittest.TestCase):
     def test_collection_options_are_restored_per_set(self):
         window=self.window;service=window.collections
         first=service.create('A');second=service.create('A');service.save_options(first,5,False);service.save_options(second,12,True)
-        window.refresh_sets();window.set_picker.setCurrentIndex(window.set_picker.findData(second))
+        window.refresh_sets();window.set_list.setCurrentRow(1)
         self.assertEqual(window.set_count.value(),12);self.assertTrue(window.second_cover.isChecked());self.assertEqual(window.set_grid.count(),12)
         self.assertTrue(window.fill_set_action.isEnabled());self.assertTrue(window.redo_set_action.isEnabled())
-        window.set_picker.setCurrentIndex(window.set_picker.findData(first))
+        window.set_list.setCurrentRow(0)
         self.assertEqual(window.set_count.value(),5);self.assertFalse(window.second_cover.isChecked())
         service.drop(second);self.assertIsNone(self.store.one('SELECT * FROM set_options WHERE set_id=?',(second,)))
+
+    def test_new_and_generated_sets_follow_visible_sidebar(self):
+        window=self.window;service=window.collections
+        first=service.create('A');window.refresh_sets()
+        self.assertEqual(window.selected_set(),first)
+        window.new_set()
+        second=window.selected_set()
+        self.assertNotEqual(second,first);self.assertEqual(window.set_list.currentRow(),1)
+        self.assertEqual(window.native_set_title.text(),service.name_entry(second)['name'])
+        third=service.create('A')
+        window.generation_finished({'set_id':third,'count':0})
+        self.assertEqual(window.set_list.currentRow(),2);self.assertEqual(window.selected_set(),third)
+        self.assertEqual(window.native_set_title.text(),service.name_entry(third)['name'])
+
+    def test_default_set_name_never_duplicates_after_deletion(self):
+        service=self.window.collections
+        first,second,third=[service.create('A') for _ in range(3)]
+        service.drop(second);latest=service.create('A')
+        self.assertNotEqual(service.name_entry(latest)['name'],service.name_entry(third)['name'])
+        names=[entry['name'] for entry in service.list('A')]
+        self.assertEqual(len(names),len(set(names)))
+
+    def test_add_to_set_dialog_uses_exact_id_even_with_duplicate_names(self):
+        window=self.window;service=window.collections
+        first=service.create('A','旧图集');second=service.create('A','旧图集');window.refresh_sets()
+        window.gallery.setCurrentRow(0);aid=window.gallery.currentItem().data(Qt.ItemDataRole.UserRole)
+        def choose_second(dialog):
+            targets=dialog.findChild(QComboBox)
+            targets.setCurrentIndex(targets.findData(second))
+            return QDialog.DialogCode.Accepted
+        with patch.object(QDialog,'exec',choose_second):
+            window.add_to_set()
+        self.wait(lambda:window.thread is None)
+        self.assertEqual(service.items(first),[])
+        self.assertEqual([a['id'] for a in service.items(second)],[aid])
+        self.assertEqual(window.selected_set(),second);self.assertEqual(window.set_list.currentRow(),1)
+
+    def test_replaced_file_is_not_hidden_by_stale_content_digest(self):
+        service=self.window.collections
+        first=self.root/'A/jpg/1.JPG';other=self.root/'A/jpg/5.JPG'
+        shutil.copyfile(first,other);Scanner(self.store,self.root).scan(self.root/'A')
+        set_id=service.create('A');service.add(set_id,self.ids['1'],slot=1)
+        relative='A/jpg/5.JPG';cached_digest(self.store,self.root,relative)
+        self.assertNotIn(self.ids['5'],[a['id'] for a in service.available_candidates('A',self.store.assets('A'))])
+        stale=self.store.digest_snapshot('A')[relative]
+        Image.new('RGB',(230,170),'orange').save(other);Scanner(self.store,self.root).scan(self.root/'A')
+        self.assertEqual(self.store.digest_snapshot('A')[relative],stale)
+        self.assertIn(self.ids['5'],[a['id'] for a in service.available_candidates('A',self.store.assets('A'))])
+        service.add(set_id,self.ids['5'],slot=2)
+        self.assertEqual([a['id'] for a in service.items(set_id)],[self.ids['1'],self.ids['5']])
+
+    def test_toggling_slot_lock_preserves_candidate_list_and_thumbnail_jobs(self):
+        window=self.window;service=window.collections;set_id=service.create('A')
+        service.add(set_id,self.ids['2'],slot=1,locked=False);window.refresh_sets()
+        window.set_grid.setCurrentRow(1);window.set_candidates.setCurrentRow(0)
+        selected=window.set_candidates.currentItem();slot=window.set_grid.currentItem()
+        count=window.set_candidates.count()
+        with patch.object(window,'refresh_set_candidates',side_effect=AssertionError('unrelated candidate refresh')),patch.object(window.thumbnail_loader,'cancel',side_effect=AssertionError('unrelated thumbnail cancellation')):
+            window.toggle_set_lock()
+            self.assertEqual(service.items(set_id)[0]['locked'],1)
+            self.assertIn('锁定1',window.set_summary.text())
+            self.assertIs(window.set_candidates.currentItem(),selected)
+            self.assertEqual(window.set_candidates.count(),count);self.assertIs(window.set_grid.currentItem(),slot)
+            window.toggle_set_lock()
+            self.assertEqual(service.items(set_id)[0]['locked'],0)
+            self.assertIn('锁定0',window.set_summary.text())
 
     def test_ready_plan_uses_latest_rescues_and_missing_source_is_a_placeholder(self):
         self.store.decide([self.ids['2'],self.ids['3']],'delete','manual');plan=Operations(self.store,self.root).deletion('A')
@@ -682,7 +810,7 @@ class WorkspaceTests(unittest.TestCase):
             window.execute_inline_plan('export');self.wait(lambda:window.thread is None)
         plan=window.export_panel.record['plan']
         self.assertTrue(all((self.root/a['dst']).exists() for a in plan['actions']))
-        second=window.collections.create('A');window.refresh_sets();window.set_picker.setCurrentIndex(window.set_picker.findData(second))
+        second=window.collections.create('A');window.refresh_sets();window.set_list.setCurrentRow(1)
         self.assertTrue(window.export_panel.isHidden());self.assertIsNone(window.export_panel.record)
 
     def test_old_workspace_positions_migrate_to_named_keys(self):
@@ -1080,14 +1208,38 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(store.assets('C')[0]['decision'],'pending')
         self.assertIn('保留',dialog.state.text())
 
+    def test_compact_screen_keeps_primary_photo_controls_and_grid_reachable(self):
+        window=self.window;window.resize(911,512);window.show();self.app.processEvents()
+        self.assertEqual(window.size(),QSize(911,512))
+        self.assertLessEqual(window.minimumWidth(),911);self.assertLessEqual(window.minimumHeight(),512)
+
+        def visible_inside(widget):
+            point=widget.mapTo(window,QPoint(0,0))
+            self.assertTrue(widget.isVisible(),widget.objectName())
+            self.assertGreaterEqual(point.x(),0);self.assertGreaterEqual(point.y(),0)
+            self.assertLessEqual(point.x()+widget.width(),window.width())
+            self.assertLessEqual(point.y()+widget.height(),window.height())
+
+        for row,widgets in ((0,(window.gallery,)),(1,(window.group_list,window.compare,window.adopt_button,
+                window.group_keep_action,window.group_delete_action,window.review_keep_selection,window.review_delete_selection)),
+                (2,(window.quality_grid,)),(3,(window.gallery,window.delete_entry))):
+            window.photo_navigation.setCurrentRow(row);self.app.processEvents()
+            for widget in (window.workspaces,window.album_picker,window.scan_button,window.task_action,window.photo_navigation,*widgets):
+                visible_inside(widget)
+        window.photo_navigation.setCurrentRow(1);self.app.processEvents()
+        self.assertGreater(window.compare.viewport().height(),0)
+        self.assertGreater(window.compare.verticalScrollBar().maximum(),0)
+        item=window.compare.item(window.compare.count()-1);window.compare.scrollToItem(item);self.app.processEvents()
+        self.assertTrue(window.compare.viewport().rect().intersects(window.compare.visualItemRect(item)))
+
     def test_panel_widths_restore_on_reopen_and_survive_window_resize(self):
-        window=self.window;window.show();window.photo_navigation.setCurrentRow(1);self.app.processEvents()
+        window=self.window;window.resize(1400,900);window.show();window.photo_navigation.setCurrentRow(1);self.app.processEvents()
         window.main_splitter.moveSplitter(220,1);window.native_review_splitter.moveSplitter(310,1)
         window.settings_writer.pool.submit(lambda:None).result(timeout=3)
         saved=self.runtime.settings();self.assertEqual(saved['panel_widths'],[220,310])
         other=MainWindow(self.store,self.runtime,self.root,saved)
         try:
-            other.show();other.photo_navigation.setCurrentRow(1);self.app.processEvents()
+            other.resize(1400,900);other.show();other.photo_navigation.setCurrentRow(1);self.app.processEvents()
             self.assertEqual(other.main_splitter.sizes()[0],220)
             self.assertEqual(other.native_review_splitter.sizes()[0],310)
             other.resize(1600,950);self.app.processEvents()

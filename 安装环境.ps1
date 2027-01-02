@@ -6,37 +6,37 @@ $env:TEMP = Join-Path $localRoot 'tmp'
 $env:TMP = $env:TEMP
 $env:PIP_CACHE_DIR = Join-Path $localRoot 'cache\pip'
 $env:PYTHONPYCACHEPREFIX = Join-Path $localRoot 'cache\pycache'
-$portableRoot = Join-Path $localRoot 'python'
-$bootstrapPython = Join-Path $portableRoot 'python.exe'
-if (-not (Test-Path -LiteralPath $bootstrapPython)) {
-    $basePython = (& python -c 'import sys; print(sys.base_prefix)').Trim()
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $basePython 'python.exe'))) { throw '找不到可复制的 Windows Python。' }
-    New-Item -ItemType Directory -Path $portableRoot -Force | Out-Null
-    Get-ChildItem -LiteralPath $basePython -File | Where-Object { $_.Name -match '^python.*\.(exe|dll)$|\.dll$|^LICENSE' } | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $portableRoot $_.Name)
-    }
-    foreach ($part in @('DLLs','Lib','include','libs')) {
-        $sourcePart = Join-Path $basePython $part
-        if (Test-Path -LiteralPath $sourcePart) {
-            & robocopy $sourcePart (Join-Path $portableRoot $part) /E /COPY:DAT /R:1 /W:1 /XJ /NP /NFL /NDL /XD '__pycache__' 'site-packages'
-            if ($LASTEXITCODE -ge 8) { throw "复制 Python 组件失败：$part" }
-        }
-    }
-}
-$pythonPath = Join-Path $localRoot 'environment\Scripts\python.exe'
+$environment = Join-Path $localRoot 'environment'
+$pythonPath = Join-Path $environment 'Scripts\python.exe'
+$probe = "import struct,sys;sys.exit(0 if sys.version_info[:2]==(3,11) and struct.calcsize('P')==8 else 1)"
 if (-not (Test-Path -LiteralPath $pythonPath)) {
-    & $bootstrapPython -m venv (Join-Path $localRoot 'environment')
-    if ($LASTEXITCODE -ne 0) { throw '创建 Python 环境失败，需要 Python 3.11 或更新版本。' }
+    if (Test-Path -LiteralPath $environment) {
+        throw '现有开发环境不完整。请先将 local/environment 移到备份位置，再重新安装；不要删除 local/data、settings 或 models。'
+    }
+    $py = Get-Command py.exe -ErrorAction SilentlyContinue
+    $python = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($py) {
+        & $py.Source -3.11 -I -c $probe
+        if ($LASTEXITCODE -ne 0) { throw '请先安装 64 位 CPython 3.11。' }
+        & $py.Source -3.11 -m venv $environment
+    } elseif ($python -and $python.Source -notlike '*\WindowsApps\*') {
+        & $python.Source -I -c $probe
+        if ($LASTEXITCODE -ne 0) { throw '请先安装 64 位 CPython 3.11。' }
+        & $python.Source -m venv $environment
+    } else {
+        throw '请先安装 64 位 CPython 3.11：https://www.python.org/downloads/windows/'
+    }
+    if ($LASTEXITCODE -ne 0) { throw '创建开发环境失败。' }
 }
-& $pythonPath -m pip install -r (Join-Path $repoRoot 'requirements-lock.txt') --disable-pip-version-check --retries 1
-if ($LASTEXITCODE -ne 0) { throw '依赖安装失败。' }
-& $pythonPath -m pip install 'torch>=2.14,<2.15' 'torchvision>=0.29,<0.30' --index-url https://download.pytorch.org/whl/cpu --disable-pip-version-check --retries 1
-if ($LASTEXITCODE -ne 0) { throw '本地视觉运行库安装失败。' }
-& $pythonPath -m pip install -r (Join-Path $repoRoot 'requirements-learning.txt') --disable-pip-version-check --retries 1
-if ($LASTEXITCODE -ne 0) { throw '个人学习依赖安装失败。' }
+# Reuse a working environment, including one created by earlier Boyo versions.
+# A venv is not a portable application. A damaged or moved one is recreated explicitly.
+& $pythonPath -I -c $probe
+if ($LASTEXITCODE -ne 0) { throw '开发环境不可用。请备份旧 local/environment 后重新运行本脚本；便携版不需要此操作。' }
+& $pythonPath -m pip --isolated install --index-url https://pypi.org/simple --cache-dir $env:PIP_CACHE_DIR --disable-pip-version-check --retries 2 -r (Join-Path $repoRoot 'requirements-lock.txt') -r (Join-Path $repoRoot 'requirements-learning.txt')
+if ($LASTEXITCODE -ne 0) { throw '依赖安装失败。请检查网络和磁盘空间。若提示哈希不符，请勿跳过校验。' }
+& $pythonPath -m pip check
+if ($LASTEXITCODE -ne 0) { throw '已安装依赖不兼容，未继续安装模型。' }
 $env:PYTHONPATH = Join-Path $repoRoot 'src'
 & $pythonPath -m boyo.model_setup --home $localRoot
 if ($LASTEXITCODE -ne 0) { throw '本地视觉权重下载失败；可重新运行本脚本续用缓存。' }
-& $bootstrapPython (Join-Path $repoRoot 'portable_env.py')
-if ($LASTEXITCODE -ne 0) { throw '开发环境初始化失败。' }
 Write-Host '安装完成。双击 启动Boyo.cmd。'

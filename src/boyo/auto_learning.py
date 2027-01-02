@@ -74,19 +74,15 @@ class AutoLearning(QObject):
         result=runtime.home/'tmp'/('learning-'+uuid.uuid4().hex+'.json')
         self.result_path=result
         process=QProcess(self); self.process=process; self.paused=False
-        env=QProcessEnvironment.systemEnvironment()
-        values={'PYTHONPATH':str(Path(__file__).resolve().parents[1]),'BOYO_LOCAL':str(runtime.home),
-                'TEMP':str(runtime.home/'tmp'),'TMP':str(runtime.home/'tmp'),
-                'PYTHONPYCACHEPREFIX':str(sys.pycache_prefix or runtime.home/'cache'/'pycache'),
-                'HF_HOME':str(runtime.home/'cache'/'huggingface'),'TORCH_HOME':str(runtime.home/'cache'/'torch'),
-                'HF_HUB_OFFLINE':'1','HF_HUB_DISABLE_TELEMETRY':'1','OMP_NUM_THREADS':'1',
-                'OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'1','NUMEXPR_NUM_THREADS':'1'}
-        for key,value in values.items(): env.insert(key,value)
-        process.setProcessEnvironment(env)
         process.setProgram(sys.executable)
-        arguments=(['--learning-worker'] if getattr(sys,'frozen',False) else ['-m','boyo.learning_worker'])
-        arguments+=['--database',str(store.path),'--home',str(runtime.home),
-                   '--root',str(self.owner.root),'--result',str(result)]
+        arguments = []
+        if not getattr(sys, 'frozen', False):
+            env = QProcessEnvironment.systemEnvironment()
+            env.insert('BOYO_LOCAL', str(runtime.home))
+            process.setProcessEnvironment(env)
+            arguments = ['-B', str(Path(__file__).resolve().parents[2] / 'launcher.py')]
+        arguments += ['--learning-worker', '--database', str(store.path),
+                      '--root', str(self.owner.root), '--result', str(result)]
         if force: arguments.append('--force')
         process.setArguments(arguments)
         process.finished.connect(lambda code,status:self.finished(process,result,code))

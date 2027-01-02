@@ -1,6 +1,22 @@
 """Local, bounded OpenCV matching. Imports stay off the GUI startup path."""
 from functools import lru_cache
 import math
+from threading import Lock
+
+_cv_lock = Lock()
+_cv = None
+
+def opencv():
+    """Initialize process-wide OpenCV once, before any parallel image work."""
+    global _cv
+    if _cv is None:
+        with _cv_lock:
+            if _cv is None:
+                import cv2
+                cv2.setNumThreads(1)
+                _cv = cv2
+    return _cv
+
 
 MATCH_VERSION = 'sift-ransac-overlap-focus-v3'
 
@@ -10,9 +26,8 @@ def descriptor_path(thumb):
 
 
 def focus_metrics(image):
-    import cv2
+    cv2 = opencv()
     import numpy as np
-    cv2.setNumThreads(1)
     gray = np.asarray(image.convert('L'))
     height, width = gray.shape
     if max(height, width) > 1800:
@@ -36,10 +51,9 @@ def focus_metrics(image):
 
 
 def save_descriptors(image, thumb):
-    import cv2
+    cv2 = opencv()
     import numpy as np
     from PIL import Image
-    cv2.setNumThreads(1)
     small = image.copy(); small.thumbnail((960,960), Image.Resampling.LANCZOS)
     gray = np.asarray(small.convert('L'))
     sift = cv2.SIFT_create(nfeatures=1600, contrastThreshold=.025)
@@ -68,7 +82,7 @@ class Matcher:
             return {k:f[k] for k in f.files}
 
     def compare(self, first, second):
-        import cv2
+        cv2 = opencv()
         import numpy as np
         a,b = self.load(str(descriptor_path(first))),self.load(str(descriptor_path(second)))
         da,db = a['descriptors'].astype(np.float32),b['descriptors'].astype(np.float32)

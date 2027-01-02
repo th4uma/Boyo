@@ -13,7 +13,7 @@ from boyo.embeddings import ensure_embeddings,weights_path,EMBEDDING_VERSION
 class EmbeddingCacheTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix='boyo-embeddings-')
-        self.runtime=Runtime(Path(self.tmp.name)); self.runtime.prepare(); self.store=Store(self.runtime.db_path)
+        self.runtime=Runtime(Path(self.tmp.name)); self.runtime.prepare(); self.store=Store(self.runtime.home/'data'/'test-library.sqlite3')
         self.assets=[{'id':n,'path':f'A/jpg/{n}.jpg','size':1,'mtime_ns':1} for n in (1,2)]
         for asset in self.assets:
             path=thumbnail_path(self.runtime,asset); path.parent.mkdir(parents=True,exist_ok=True)

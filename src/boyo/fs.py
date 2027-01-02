@@ -5,6 +5,8 @@ import os
 import stat as statmod
 from pathlib import Path, PurePosixPath
 
+from .tasks import TaskCancelled
+
 
 RAW_EXTS = {".arw", ".cr2", ".cr3", ".nef", ".nrw", ".raf", ".dng", ".orf", ".rw2", ".pef", ".srw"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
@@ -40,19 +42,21 @@ def sha256(path: Path, control=None):
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             if control and not control.checkpoint():
-                raise ValueError("任务已取消")
+                raise TaskCancelled("任务已取消")
             digest.update(block)
     return digest.hexdigest()
 
 
-def cached_digest(store, root, relative):
+def cached_digest(store, root, relative, *, expected=None, control=None):
     path = checked(root, relative, True)
     stat = path.stat()
+    if expected is not None and (stat.st_size, stat.st_mtime_ns) != expected:
+        raise ValueError(f"照片已变化，请先重新扫描：{relative}")
     row = store.one("SELECT sha256 FROM digests WHERE path=? AND size=? AND mtime_ns=?",
                     (relative, stat.st_size, stat.st_mtime_ns))
     if row:
         return row["sha256"]
-    digest = sha256(path)
+    digest = sha256(path, control)
     after = path.stat()
     if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
         raise ValueError("文件在读取期间发生变化")

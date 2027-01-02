@@ -26,7 +26,7 @@ class PhotoCase(unittest.TestCase):
         for folder in ("jpg", "raw", "精选/jpg", "精选/raw", "成片"):
             (self.album / folder).mkdir(parents=True, exist_ok=True)
         self.runtime = Runtime(self.root / "tools" / "test" / "local"); self.runtime.prepare()
-        self.store = Store(self.runtime.db_path)
+        self.store = Store(self.runtime.home/'data'/'test-library.sqlite3')
         self.scan = Scanner(self.store, self.root)
         self.ops = Operations(self.store, self.root)
 
@@ -52,6 +52,110 @@ class PhotoCase(unittest.TestCase):
 
     def asset(self, name, role="ordinary_jpeg"):
         return next(a for a in self.store.assets(self.album.name) if Path(a["path"]).name == name and a["role"] == role)
+
+    def test_retained_same_stem_jpg_keeps_shared_raw_and_xmp(self):
+        pending = self.jpg("DSC10.JPG")
+        retained = self.jpg("DSC10.JPG", folder="", seed=1)
+        raw = self.raw("DSC10.ARW")
+        xmp = raw.with_suffix(".xmp"); xmp.write_text("edit", encoding="utf-8")
+        assets = self.inventory()
+        by_path = {a['path']: a for a in assets}
+        pending_id = by_path[pending.relative_to(self.root).as_posix()]['id']
+        keep_id = by_path[retained.relative_to(self.root).as_posix()]['id']
+        self.store.decide([pending_id], 'delete', 'manual')
+        self.store.decide([keep_id], 'keep', 'manual')
+        plan = self.ops.deletion(self.album.name, asset_ids=[pending_id])
+        self.assertEqual([a['asset_id'] for a in plan['actions']], [pending_id])
+        self.assertTrue(plan['warnings'])
+        self.assertEqual(self.ops.execute(plan['id'])['done'], 1)
+        self.assertTrue(retained.is_file() and raw.is_file() and xmp.is_file())
+
+    def test_new_same_stem_jpg_invalidates_old_raw_move_before_execution(self):
+        jpg = self.jpg("DSC11.JPG"); raw = self.raw("DSC11.ARW")
+        self.inventory(); self.store.decide([self.asset(jpg.name)['id']], 'delete', 'manual')
+        plan = self.ops.deletion(self.album.name)
+        self.assertEqual(len(plan['actions']), 2)
+        another = self.jpg("DSC11.JPG", folder="", seed=1)
+        with self.assertRaises(ValueError):
+            self.ops.execute(plan['id'])
+        self.assertTrue(jpg.is_file() and raw.is_file() and another.is_file())
+
+    def test_interrupted_move_and_restore_reconcile_without_moving_any_files(self):
+        from boyo.fs import rename_no_replace
+        jpg = self.jpg("DSC13.JPG"); raw = self.raw("DSC13.ARW")
+        self.inventory(); self.store.decide([self.asset(jpg.name)['id']], 'delete','manual')
+        plan = self.ops.deletion(self.album.name); first=plan['actions'][0]
+        dst=self.root/first['dst'];dst.parent.mkdir(parents=True)
+        self.store.execute("UPDATE plans SET state='running' WHERE id=?", (plan['id'],))
+        jid=self.store.execute("INSERT INTO journal(plan_id,seq,src,dst,action,sha256,state) VALUES (?,?,?,?,?,?,?)",
+                               (plan['id'],0,first['src'],first['dst'],'move',first['sha256'],'intent'))
+        rename_no_replace(jpg,dst)  # crash immediately after the OS move
+        result=self.ops.reconcile_interrupted(self.album.name)
+        self.assertEqual((result['repaired'],result['manual']),(1,0))
+        self.assertEqual(self.store.one('SELECT state FROM plans WHERE id=?',(plan['id'],))['state'],'partial')
+        self.assertEqual(self.store.one('SELECT state FROM journal WHERE id=?',(jid,))['state'],'done')
+        self.assertFalse(jpg.exists()); self.assertTrue(dst.is_file() and raw.is_file())
+        self.store.execute("UPDATE journal SET state='restoring' WHERE id=?",(jid,))
+        rename_no_replace(dst,jpg)  # crash immediately after restore
+        result=self.ops.reconcile_interrupted(self.album.name)
+        self.assertEqual(result['repaired'],1)
+        self.assertEqual(self.store.one('SELECT state FROM journal WHERE id=?',(jid,))['state'],'restored')
+        self.assertTrue(jpg.is_file() and raw.is_file()); self.assertFalse(dst.exists())
+
+    def test_restore_database_failure_keeps_recoverable_journal_and_review(self):
+        import sqlite3
+
+        jpg = self.jpg("CRASH01.JPG")
+        content = sha256(jpg)
+        self.inventory()
+        ident = self.asset(jpg.name)["id"]
+        self.store.decide([ident], "delete", "manual")
+        plan = self.ops.deletion(self.album.name)
+        self.assertEqual(self.ops.execute(plan["id"])["done"], 1)
+        row = self.store.one("SELECT id,dst FROM journal WHERE plan_id=?", (plan["id"],))
+        with self.store.connect() as db:
+            db.executescript(f"""CREATE TRIGGER fail_restore BEFORE UPDATE OF decision ON assets
+                WHEN NEW.decision='pending' AND OLD.id={ident}
+                BEGIN SELECT RAISE(ABORT, 'fault injection'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.ops.restore(row["id"])
+        self.assertEqual(sha256(jpg), content)
+        self.assertFalse((self.root / row["dst"]).exists())
+        self.assertEqual(self.store.one("SELECT state FROM journal WHERE id=?", (row["id"],))["state"], "restoring")
+        self.assertEqual(self.store.one("SELECT decision FROM assets WHERE id=?", (ident,))["decision"], "delete")
+        self.store.execute("DROP TRIGGER fail_restore")
+        self.assertEqual(self.ops.reconcile_interrupted(self.album.name)["repaired"], 1)
+        self.assertEqual(self.store.one("SELECT state FROM journal WHERE id=?", (row["id"],))["state"], "restored")
+        self.assertEqual(self.store.one("SELECT decision,present FROM assets WHERE id=?", (ident,)),
+                         {"decision": "pending", "present": 1})
+        self.assertEqual(sha256(jpg), content)
+
+    def test_interrupted_move_conflict_is_left_for_manual_review(self):
+        jpg=self.jpg('DSC14.JPG')
+        self.inventory(); self.store.decide([self.asset(jpg.name)['id']],'delete','manual')
+        plan=self.ops.deletion(self.album.name); first=plan['actions'][0]
+        dst=self.root/first['dst'];dst.parent.mkdir(parents=True)
+        self.store.execute("UPDATE plans SET state='running' WHERE id=?", (plan['id'],))
+        jid=self.store.execute("INSERT INTO journal(plan_id,seq,src,dst,action,sha256,state) VALUES (?,?,?,?,?,?,?)",
+                               (plan['id'],0,first['src'],first['dst'],'move',first['sha256'],'intent'))
+        shutil.copy2(jpg,dst)  # conflicting two copies
+        result=self.ops.reconcile_interrupted(self.album.name)
+        self.assertEqual((result['repaired'],result['manual']),(0,1))
+        self.assertEqual(self.store.one('SELECT state FROM journal WHERE id=?',(jid,))['state'],'intent')
+        self.assertTrue(jpg.is_file() and dst.is_file())
+
+    def test_cancelled_execution_reports_partial_and_refreshes_inventory(self):
+        from boyo.fs import rename_no_replace
+        jpg = self.jpg("DSC12.JPG"); raw = self.raw("DSC12.ARW")
+        self.inventory(); self.store.decide([self.asset(jpg.name)['id']], 'delete', 'manual')
+        plan = self.ops.deletion(self.album.name); control = Control()
+        def move_then_stop(src,dst):
+            rename_no_replace(src,dst); control.cancel.set()
+        with patch('boyo.operations.rename_no_replace',side_effect=move_then_stop):
+            result = self.ops.execute(plan['id'], control=control)
+        self.assertEqual((result['state'],result['done']), ('partial',1))
+        self.assertTrue(self.store.one('SELECT complete FROM albums WHERE path=?',(self.album.name,))['complete'])
+        self.assertFalse(jpg.exists()); self.assertTrue(raw.is_file())
 
     def test_selected_copy_protects_original_and_raw(self):
         jpg = self.jpg("DSC1.JPG"); self.raw("DSC1.ARW")
@@ -338,6 +442,102 @@ class PhotoCase(unittest.TestCase):
         sets.add(one, self.asset("cover.JPG", "finished")["id"]); sets.add(one, self.asset("a.JPG")["id"])
         sets.add(two, self.asset("cover2.JPG", "finished")["id"])
         with self.assertRaises(ValueError): sets.add(two, self.asset("b.JPG")["id"])
+
+    def test_replaced_collection_member_has_current_content_identity(self):
+        a=self.jpg("a.JPG",seed=51); b=self.jpg("b.JPG",seed=52)
+        c=self.album/"jpg/c.JPG"; shutil.copy2(a,c)
+        self.inventory(); sets=Collections(self.store,self.root)
+        one=sets.create(self.album.name); two=sets.create(self.album.name)
+        sets.add(one,self.asset(a.name)['id'],slot=1)
+        shutil.copy2(b,a); self.inventory()
+        with self.assertRaisesRegex(ValueError,"b.JPG"):
+            sets.add(two,self.asset(b.name)['id'],slot=1)
+        sets.add(two,self.asset(c.name)['id'],slot=1)
+        self.assertEqual(sets.items(one)[0]['slot'],1)
+        self.assertEqual(sets.items(two)[0]['id'],self.asset(c.name)['id'])
+
+    def test_existing_member_content_conflict_is_reported_without_removal(self):
+        a=self.jpg("a.JPG",seed=53); b=self.jpg("b.JPG",seed=54)
+        self.inventory(); sets=Collections(self.store,self.root)
+        one=sets.create(self.album.name); two=sets.create(self.album.name)
+        sets.add(one,self.asset(a.name)['id'],slot=1)
+        sets.add(two,self.asset(b.name)['id'],slot=1)
+        shutil.copy2(a,b); self.inventory()
+        self.assertEqual(sets.conflicted_slots(one),{1})
+        self.assertEqual(sets.conflicted_slots(two),{1})
+        self.assertEqual(len(sets.items(one)),1);self.assertEqual(len(sets.items(two)),1)
+        sets.remove(two,1)
+        self.assertEqual(sets.conflicted_slots(one),set())
+
+    def test_batch_add_conflict_rolls_back_and_can_retry(self):
+        for i in range(3):self.jpg(f"{i}.JPG",seed=i+60)
+        self.inventory(); sets=Collections(self.store,self.root)
+        one=sets.create(self.album.name);two=sets.create(self.album.name)
+        ids=[self.asset(f"{i}.JPG")['id'] for i in range(3)]
+        sets.add(one,ids[1],slot=1)
+        with self.assertRaisesRegex(ValueError,"1.JPG"):
+            sets.add_batch(self.album.name,two,ids,Control())
+        self.assertEqual(sets.items(two),[])
+        before=sets.list(self.album.name)
+        with self.assertRaisesRegex(ValueError,"1.JPG"):
+            sets.add_batch(self.album.name,None,ids,Control())
+        self.assertEqual(sets.list(self.album.name),before)
+        sets.remove(one,1)
+        sets.add_batch(self.album.name,two,ids,Control())
+        self.assertEqual([row['id'] for row in sets.items(two)],ids)
+
+    def test_cancel_on_last_entry_preserves_unvisited_directory_and_retry(self):
+        # Exactly 25 root files trigger the progress callback on the last file.
+        album=self.root/'Boundary'
+        unseen=album/'000dir'/'remaining.jpg'
+        unseen.parent.mkdir(parents=True)
+        Image.new('RGB',(2,2),'blue').save(unseen)
+        for i in range(25):
+            Image.new('RGB',(2,2),'red').save(album/f'{i:02d}.jpg')
+        scanner=Scanner(self.store,self.root)
+        self.assertEqual(scanner.scan(album)['count'],26)
+        control=Control()
+        result=scanner.scan(album,lambda *_:control.cancel.set(),control=control)
+        self.assertFalse(result['complete'])
+        self.assertEqual(len(self.store.assets('Boundary')),26)
+        self.assertTrue(unseen.is_file())
+        self.assertFalse(self.store.one("SELECT complete FROM albums WHERE path='Boundary'")['complete'])
+        self.assertEqual(scanner.scan(album)['count'],26)
+        self.assertTrue(self.store.one("SELECT complete FROM albums WHERE path='Boundary'")['complete'])
+
+    def test_export_uses_disjoint_directories_without_full_scans(self):
+        a=self.jpg("a.JPG","成片",seed=71);b=self.jpg("b.JPG","成片",seed=72)
+        self.inventory();sets=Collections(self.store,self.root)
+        one=sets.create(self.album.name);sets.add(one,self.asset(a.name,"finished")['id'])
+        with patch.object(Scanner,'scan',side_effect=AssertionError('copy-only export must not scan the album')):
+            first=self.ops.export_set(one);self.assertEqual(self.ops.execute(first['id'])['done'],1)
+            sets.drop(one);two=sets.create(self.album.name);sets.add(two,self.asset(b.name,"finished")['id'])
+            second=self.ops.export_set(two);self.assertEqual(self.ops.execute(second['id'])['done'],1)
+        for plan,path in ((first,a),(second,b)):
+            output=self.root/plan['output_folder']
+            self.assertEqual([p.name for p in output.iterdir()],[f"01_{path.name}"])
+            self.assertEqual(sha256(output/f"01_{path.name}"),sha256(path))
+        self.assertNotEqual(first['output_folder'],second['output_folder'])
+        self.assertEqual(sets.name_entry(two)['name'],'图集001')
+
+    def test_export_rejects_changed_member_and_reserved_output(self):
+        a=self.jpg("a.JPG","成片",seed=73);b=self.jpg("b.JPG",seed=74)
+        self.inventory();sets=Collections(self.store,self.root)
+        sid=sets.create(self.album.name);sets.add(sid,self.asset(a.name,"finished")['id'])
+        plan=self.ops.export_set(sid)
+        output=self.root/plan['output_folder'];output.mkdir(parents=True)
+        (output/'old.txt').write_text('old')
+        with self.assertRaisesRegex(ValueError,"导出目录已存在"):
+            self.ops.execute(plan['id'])
+        self.assertEqual([p.name for p in output.iterdir()],['old.txt'])
+        second=self.ops.export_set(sid)
+        sets.add(sid,self.asset(b.name)['id'],slot=1)
+        with self.assertRaisesRegex(ValueError,"图集在检查后已改变"):
+            self.ops.execute(second['id'])
+        third=self.ops.export_set(sid);self.jpg(b.name,seed=75)
+        with self.assertRaisesRegex(ValueError,"预览后发生变化"):
+            self.ops.execute(third['id'])
+        self.assertFalse((self.root/third['output_folder']).exists())
 
     def test_generate_preserves_locks_and_export_is_copy(self):
         self.jpg("cover.JPG", "成片", seed=1)

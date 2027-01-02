@@ -16,6 +16,9 @@ class NavigationDelegate(QuietItemDelegate):
         rect=QRectF(option.rect).adjusted(0,2,0,-3)
         if option.state&QStyle.StateFlag.State_Selected:
             painter.fillRect(rect,QColor('#22252B'));painter.fillRect(QRectF(rect.x(),rect.y()+10,2,rect.height()-20),QColor('#73B596'))
+        if option.state&QStyle.StateFlag.State_HasFocus:
+            painter.setPen(QPen(QColor('#73B596'),1));painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(rect.adjusted(3,2,-3,-2))
         label=index.data(Qt.ItemDataRole.DisplayRole).split('\n')[0];count=index.data(Qt.ItemDataRole.UserRole+3)
         painter.setFont(font(13));painter.setPen(QColor('#E4E7E4'))
         right=30 if count is not None else 5;text_rect=rect.adjusted(10,0,-right,0)
@@ -83,7 +86,8 @@ class ThumbnailDelegate(FixedItemDelegate):
             if self.kind=='quality' and asset:
                 row=self.owner.quality_entries.get(aid,{})
                 note='；'.join(issue.get('label','') for issue in row.get('issues',[])) or '待复核'
-            elif self.kind=='set':note=('成片封面' if slot==0 else '普通照片') if asset else ''
+            elif self.kind=='set':
+                note=('内容重复' if slot in self.owner.native_set_conflicts else '成片封面' if slot==0 else '普通照片') if asset else ''
             elif asset and self.owner.filter.currentText()=='待删 JPG' and decision!='delete':note='本轮已救回' if decision=='keep' else '本轮已撤销'
             painter.setFont(font(11));painter.setPen(QColor('#A9B0AA'));fm=QFontMetrics(painter.font())
             painter.drawText(line.translated(0,20),Qt.AlignmentFlag.AlignVCenter|Qt.AlignmentFlag.AlignLeft,fm.elidedText(note,Qt.TextElideMode.ElideRight,int(line.width())))

@@ -47,6 +47,7 @@ class ReviewTests(unittest.TestCase):
         self.ids = {Path(a["path"]).stem: a["id"] for a in self.store.assets(self.album.name) if a["role"] == "ordinary_jpeg"}
         self.group = {"id": "review-group", "keep": self.ids["1"], "strength": "保守",
                       "candidates": [{"id": self.ids[n], "phash_distance": 2, "dhash_distance": 3} for n in ("2", "3", "4")]}
+        self.group['evidence_stamps']={str(a['id']):[a['size'],a['mtime_ns']] for a in self.store.assets(self.album.name)}
         self.store.execute("INSERT INTO groups VALUES (?,?,?)", (self.group["id"], self.album.name, json.dumps(self.group)))
         self.window = MainWindow(self.store, self.runtime, self.root, self.runtime.settings())
         self.dialogs = []
@@ -162,6 +163,19 @@ class ReviewTests(unittest.TestCase):
         self.assertFalse(reference.keep_button.isEnabled())
         reference.decide("delete")
         self.assertEqual(self.store.asset(self.ids["1"])["decision"], "pending")
+
+    def test_normal_adoption_rejects_replaced_photo_and_legacy_group_without_evidence(self):
+        from boyo.review_workflow import adoption_decisions
+        old_group = dict(self.group)
+        Image.new('RGB',(170,99),'cyan').save(self.album/'jpg/2.JPG')
+        Scanner(self.store,self.root).scan(self.album)
+        decisions,_ = adoption_decisions(self.store,self.root,self.album.name,old_group)
+        self.assertNotIn(self.ids['2'],decisions)
+        self.assertEqual(decisions.get(self.ids['3']),'delete')
+        old_group.pop('evidence_stamps')
+        decisions,_ = adoption_decisions(self.store,self.root,self.album.name,old_group)
+        self.assertEqual(decisions,{})
+        self.assertEqual(self.store.asset(self.ids['2'])['decision'],'pending')
 
     def test_individual_card_decisions_survive_adopting_remaining_suggestions(self):
         self.window.show();self.window.photo_navigation.setCurrentRow(1);self.app.processEvents()

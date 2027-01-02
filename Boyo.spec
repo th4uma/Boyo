@@ -1,4 +1,6 @@
 import sys
+import tomllib
+from PyInstaller.utils.win32 import versioninfo as vi
 from pathlib import Path
 from PyInstaller.utils.hooks import copy_metadata, get_package_paths
 
@@ -48,10 +50,25 @@ class StartupPYZ(PYZ):
         super().__postinit__()
 
 
+# The Shell file properties and the package metadata use the same release number.
+version = tomllib.loads((repo / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+parts = tuple(map(int, version.split('.')))
+if not 1 <= len(parts) <= 4 or any(not 0 <= n <= 65535 for n in parts):
+    raise ValueError(f'Invalid Windows release version: {version}')
+parts += (0,) * (4 - len(parts))
+strings = {'ProductName': 'Boyo', 'FileDescription': 'Boyo 照片整理',
+           'FileVersion': version, 'ProductVersion': version,
+           'InternalName': 'Boyo', 'OriginalFilename': 'Boyo.exe'}
+resource = vi.VSVersionInfo(
+    ffi=vi.FixedFileInfo(filevers=parts, prodvers=parts, mask=0x3f, flags=0, OS=0x40004, fileType=1),
+    kids=[vi.StringFileInfo([vi.StringTable('080404b0', [vi.StringStruct(k, v) for k, v in strings.items()])]),
+          vi.VarFileInfo([vi.VarStruct('Translation', [0x0804, 1200])])],
+)
+
 archive = StartupPYZ(analysis.pure)
 exe = EXE(
     archive, analysis.scripts, [], exclude_binaries=True, name='Boyo',
-    console=False, icon=str(repo / 'src/boyo/assets/boyo.ico'),
+    console=False, version=resource, icon=str(repo / 'src/boyo/assets/boyo.ico'),
     contents_directory='app', upx=False,
 )
 bundle = COLLECT(exe, analysis.binaries, analysis.datas, name='Boyo', upx=False)

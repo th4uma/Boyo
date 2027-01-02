@@ -1,6 +1,8 @@
 """Small, bounded Lab moment matching after RAW development, using OpenCV."""
 import io
 
+from .tasks import TaskCancelled
+
 
 def load_srgb(path):
     from PIL import Image,ImageOps,ImageCms
@@ -14,10 +16,10 @@ def load_srgb(path):
 
 
 def sample_lab(image):
-    import cv2
+    from .vision import opencv
+    cv2 = opencv()
     import numpy as np
     from PIL import Image
-    cv2.setNumThreads(1)
     sample=image.copy();sample.thumbnail((960,960),Image.Resampling.LANCZOS)
     return cv2.cvtColor(np.asarray(sample,dtype=np.float32)/255,cv2.COLOR_RGB2LAB)
 
@@ -55,15 +57,15 @@ def fit_to_reference(image,reference,*,developed=True):
 
 
 def apply_match(image,parameters,control=None):
-    import cv2
+    from .vision import opencv
+    cv2 = opencv()
     import numpy as np
     from PIL import Image
-    cv2.setNumThreads(1)
     scale=np.array(parameters['scale'],np.float32);offset=np.array(parameters['offset'],np.float32)
     if np.allclose(scale,1) and np.allclose(offset,0):return image.copy()
     result=Image.new('RGB',image.size)
     for top in range(0,image.height,256):
-        if control and not control.checkpoint():raise ValueError('调色已取消，原图未修改')
+        if control and not control.checkpoint():raise TaskCancelled('调色已取消，原图未修改')
         box=(0,top,image.width,min(top+256,image.height))
         rgb=np.asarray(image.crop(box),dtype=np.float32)/255
         lab=cv2.cvtColor(rgb,cv2.COLOR_RGB2LAB)*scale+offset

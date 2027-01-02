@@ -1,8 +1,9 @@
-param([switch]$Deploy)
+﻿[CmdletBinding()]
+param()
+
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
-$base = Split-Path -Parent $repo
-$local = Join-Path $base 'local'
+$local = Join-Path (Split-Path -Parent $repo) 'local'
 $python = Join-Path $local 'environment\Scripts\python.exe'
 $tools = Join-Path $local 'tmp\build-tools'
 $work = Join-Path $local 'tmp\package-work'
@@ -20,13 +21,4 @@ if ($LASTEXITCODE -ne 0) { throw 'Install requirements-build.txt into local/tmp/
 & $python -m PyInstaller --noconfirm --distpath $output --workpath $work (Join-Path $repo 'Boyo.spec')
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
-$bundle = Join-Path $output 'Boyo'
-if ($Deploy) {
-    $exe = Join-Path $base 'Boyo.exe'
-    if (Get-Process -Name Boyo -ErrorAction SilentlyContinue) { throw 'Close Boyo.exe before updating it.' }
-    Copy-Item -LiteralPath (Join-Path $bundle 'app') -Destination $base -Recurse -Force
-    Copy-Item -LiteralPath (Join-Path $bundle 'Boyo.exe') -Destination $exe -Force
-    Write-Host $exe
-} else {
-    Write-Host (Join-Path $bundle 'Boyo.exe')
-}
+Write-Host (Join-Path $output 'Boyo\Boyo.exe')

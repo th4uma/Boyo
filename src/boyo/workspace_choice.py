@@ -66,12 +66,15 @@ def choose_initial_workspace(parent=None):
 
 
 def startup_workspace(runtime, settings, requested=None, screenshot=False):
-    """Never bind a default directory before the user has chosen a library."""
-    root = (requested or Path(settings['workspace'])).resolve()
-    if not requested and not screenshot and not (runtime.home / 'settings/settings.json').exists():
-        from .portability import read_binding
-        if len(read_binding(runtime)['entries']) != 1:
-            return choose_initial_workspace()
+    """Open exactly the requested or remembered library, never infer one from the tool path."""
+    selected = requested or settings.get('workspace')
+    if not selected:
+        if screenshot:
+            raise ValueError('截图测试必须指定图库。')
+        return choose_initial_workspace()
+    root = Path(selected).resolve()
     if not root.is_dir():
+        if screenshot:
+            raise ValueError(f'截图测试图库不存在：{root}')
         return recover_missing(None, runtime, root)
     return root

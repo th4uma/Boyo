@@ -25,6 +25,57 @@ class PortabilityTests(unittest.TestCase):
         target=self.base/'moved';shutil.copytree(self.root,target)
         return target,Runtime(target/'tools/Boyo/local')
 
+    def test_cache_cleanup_only_removes_unreferenced_generated_files(self):
+        from boyo.imaging import thumbnail_path, prune_thumbnail_cache, _thumbnail_key
+        from boyo.tasks import Control
+        asset=self.store.assets('album')[0]
+        live=thumbnail_path(self.runtime,asset);live.write_bytes(b'keep')
+        legacy=live.with_name(_thumbnail_key(asset,legacy=True)+'.webp');legacy.write_bytes(b'legacy')
+        stale=live.with_name('f'*64+'.webp');stale.write_bytes(b'regenerable')
+        unknown=live.with_name('not-a-generated-cache.webp');unknown.write_bytes(b'unknown')
+        self.store.execute('UPDATE assets SET present=0 WHERE id=?',(asset['id'],))
+        result=prune_thumbnail_cache(self.runtime,Control(),lambda *a:None)
+        self.assertEqual((result['removed'],result['bytes']),(1,len(b'regenerable')))
+        self.assertFalse(stale.exists())
+        self.assertTrue(all(p.is_file() for p in (live,legacy,unknown,self.photo,self.store.path)))
+
+    def test_schema_upgrade_creates_consistent_legacy_backup_and_refuses_newer_schema(self):
+        import sqlite3
+        from contextlib import closing
+        from boyo.store import SCHEMA,SCHEMA_VERSION
+        old=self.runtime.home/'data'/'library-legacy-test.sqlite3'
+        conn=sqlite3.connect(old)
+        conn.executescript(SCHEMA);conn.execute("INSERT INTO albums VALUES ('old',0,1,'[]')");conn.commit();conn.close()
+        store=Store(old)
+        self.assertEqual(store.one('SELECT path FROM albums')['path'],'old')
+        self.assertEqual(store.one('PRAGMA user_version')['user_version'],SCHEMA_VERSION)
+        backup=old.parent/'backups'/f'{old.stem}-before-schema-{SCHEMA_VERSION}.sqlite3'
+        with closing(sqlite3.connect(backup)) as snap:
+            self.assertEqual(snap.execute('PRAGMA user_version').fetchone()[0],0)
+            self.assertEqual(snap.execute('PRAGMA quick_check').fetchone()[0],'ok')
+            self.assertEqual(snap.execute('SELECT path FROM albums').fetchone()[0],'old')
+        with store.connect() as db:db.execute(f'PRAGMA user_version={SCHEMA_VERSION+1}')
+        with self.assertRaises(ValueError):Store(old)
+        with closing(sqlite3.connect(old)) as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0],SCHEMA_VERSION+1)
+
+    def test_distinct_library_cache_isolation_and_relocation_preserves_cache_key(self):
+        from boyo.imaging import thumbnail_path
+        a = self.store.assets('album')[0]
+        old = thumbnail_path(self.runtime,a)
+        target, runtime = self.copy()
+        # Opening a second library with identical relative metadata must
+        # not reuse thumbnails or geometric descriptors of the first one.
+        distinct = open_workspace(self.runtime,target)
+        distinct.execute("INSERT INTO albums VALUES ('album',0,1,'[]')")
+        distinct.execute("INSERT INTO assets(album,path,stem,role,logical_key,size,mtime_ns) VALUES (?,?,?,?,?,?,?)",
+                         tuple(a[k] for k in ('album','path','stem','role','logical_key','size','mtime_ns')))
+        self.assertNotEqual(old,thumbnail_path(self.runtime,distinct.assets('album')[0]))
+        # Explicit relocation preserves the original bound database identity.
+        old_name = old.name
+        relocated = runtime.home/'data'/self.store.path.name
+        self.assertEqual(old_name,thumbnail_path(runtime,Store(relocated).assets('album')[0]).name)
+
     def test_copied_workspace_does_not_auto_rebind_even_with_same_photos(self):
         target,runtime=self.copy()
         self.assertEqual(Path(runtime.settings()['workspace']),self.root)
@@ -122,5 +173,21 @@ class PortabilityTests(unittest.TestCase):
         (self.runtime.home/'settings/settings.json').unlink()
         self.assertEqual(Path(self.runtime.settings()['workspace']),self.root)
         self.assertEqual(open_workspace(self.runtime,self.root).path,self.store.path)
+
+    def test_partial_legacy_settings_recover_only_the_unique_saved_binding(self):
+        self.runtime.save_settings({'delay_ms': 60})
+        settings = self.runtime.settings()
+        self.assertEqual(Path(settings['workspace']), self.root)
+        self.assertEqual(settings['delay_ms'], 0)
+        self.assertEqual(open_workspace(self.runtime,self.root).path,self.store.path)
+
+    def test_fresh_runtime_does_not_infer_gallery_from_program_location(self):
+        fresh = Runtime(self.base/'fresh-program/local')
+        fresh.prepare()
+        self.assertIsNone(fresh.settings()['workspace'])
+        self.assertEqual(list((fresh.home/'data').iterdir()), [])
+        with self.assertRaises(ValueError):
+            repair_workspace(fresh,self.root,confirmed=True)
+        self.assertFalse(binding_path(fresh).exists())
 
 if __name__=='__main__':unittest.main()

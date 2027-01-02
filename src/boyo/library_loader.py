@@ -45,7 +45,9 @@ class LibraryLoader:
         self.future = None
         self.context = None
         self.changes = {}
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='boyo-library')
+        # One superseded blocking read must not delay the latest album.
+        # At most two active reads, and only the newest queued future survives.
+        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='boyo-library')
 
     def submit(self, context, *, asynchronous, emit, finish):
         self.serial += 1
@@ -55,14 +57,22 @@ class LibraryLoader:
         if self.future is not None:
             self.future.cancel()
 
+        def current(): return context['serial']==self.serial
+
         def read():
             try:
+                if not current():return
                 store, album = context['store'], context['album']
                 assets = store.assets(album)
+                if not current():return
                 by_id = {a['id']: a for a in assets}
-                result = (assets, by_id, read_review(store, album),
-                          read_quality(store, context['runtime'], album, by_id))
+                review=read_review(store,album)
+                if not current():return
+                quality=read_quality(store,context['runtime'],album,by_id)
+                if not current():return
+                result=(assets,by_id,review,quality)
             except Exception as exc:
+                if not current():return
                 if asynchronous:
                     emit(context, None, str(exc))
                 else:

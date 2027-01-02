@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,6 +32,10 @@ CREATE TABLE IF NOT EXISTS reviews (
  asset_id INTEGER PRIMARY KEY, context TEXT NOT NULL, decision TEXT NOT NULL,
  updated REAL NOT NULL, FOREIGN KEY(asset_id) REFERENCES assets(id)
 );
+CREATE TABLE IF NOT EXISTS decision_digests (
+ asset_id INTEGER PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+ sha256 TEXT NOT NULL, FOREIGN KEY(asset_id) REFERENCES assets(id)
+);
 CREATE TABLE IF NOT EXISTS feedback (
  asset_id INTEGER PRIMARY KEY, context TEXT NOT NULL, decision TEXT NOT NULL,
  source TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
@@ -53,6 +58,7 @@ CREATE TABLE IF NOT EXISTS analysis_runs (album TEXT PRIMARY KEY, signature TEXT
 CREATE TABLE IF NOT EXISTS pair_matches (
  album TEXT NOT NULL, cache_key TEXT PRIMARY KEY, data TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS pair_matches_album ON pair_matches(album);
 CREATE TABLE IF NOT EXISTS quality_cache (
  path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
  version TEXT NOT NULL, data TEXT NOT NULL
@@ -89,14 +95,91 @@ CREATE TABLE IF NOT EXISTS set_options (
 """
 
 
+SCHEMA_VERSION = 2
+
+STALE_DECISION = '照片已变化，未保存本次决定'
+
+def decision_identity(asset):
+    return tuple(asset[k] for k in ('album','path','size','mtime_ns'))
+
+def decision_version(asset):
+    return (*decision_identity(asset),asset.get('_sha256'))
+
+def decision_content(root, decisions, versions, store=None):
+    # Read only the files the user marks for physical removal, outside the DB
+    # write lock. An existing view digest detects a same-size/time replacement.
+    from .fs import checked,sha256
+    hashes={}
+    for aid,state in decisions.items():
+        version=versions.get(aid)
+        if version is None:raise ValueError(STALE_DECISION)
+        if state!='delete' and not (len(version)>4 and version[4]):continue
+        _,relative,size,mtime=version[:4]
+        path=checked(root,relative,True)
+        before=path.stat()
+        if (before.st_size,before.st_mtime_ns)!=(size,mtime):raise ValueError(STALE_DECISION)
+        digest=sha256(path)
+        after=path.stat()
+        if (after.st_size,after.st_mtime_ns)!=(size,mtime):raise ValueError(STALE_DECISION)
+        if len(version)>4 and version[4] and version[4]!=digest:
+            if store is not None:store.record_content_replacement(aid,version,digest,path)
+            raise ValueError(STALE_DECISION)
+        hashes[aid]=digest
+    return hashes
+
+
 class Store:
     def __init__(self, path: Path, *, regenerable=False):
         self.path = Path(path)
         self.regenerable=regenerable
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
-            db.executescript(SCHEMA)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise ValueError('数据库版本高于此软件版本，请使用原新版，不会覆盖数据。')
+            if version < SCHEMA_VERSION:
+                existing = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+                if existing:
+                    # Preserve the pre-versioned database (including WAL state)
+                    # before assigning a schema version or adding tables.
+                    backup = self.path.parent/'backups'/f'{self.path.stem}-before-schema-{SCHEMA_VERSION}.sqlite3'
+                    if not backup.exists(): self._backup_connection(db, backup)
+                    reference = sqlite3.connect(':memory:')
+                    try:
+                        reference.executescript(SCHEMA)
+                        expected = {r[0] for r in reference.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        for table in existing & expected:
+                            columns = {r[1] for r in db.execute(f'PRAGMA table_info("{table}")')}
+                            required = {r[1] for r in reference.execute(f'PRAGMA table_info("{table}")')}
+                            if not required <= columns:
+                                raise ValueError('旧数据库结构不兼容，已保留迁移前备份，未修改数据。')
+                    finally: reference.close()
+                db.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version={SCHEMA_VERSION};\nCOMMIT;")
             db.execute("PRAGMA journal_mode=WAL")
+
+    @staticmethod
+    def _backup_connection(db, destination):
+        from .fs import rename_no_replace
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists(): raise FileExistsError(str(destination))
+        with tempfile.NamedTemporaryFile(prefix='backup-', suffix='.sqlite3.tmp', dir=destination.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            target = sqlite3.connect(temporary)
+            try:
+                db.backup(target)
+                if target.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+                    raise ValueError('数据库备份校验失败')
+            finally: target.close()
+            rename_no_replace(temporary,destination)
+        finally: temporary.unlink(missing_ok=True)
+
+    def backup_to(self, destination):
+        """Create a consistent, checked snapshot without overwriting a backup."""
+        destination = Path(destination)
+        if destination.resolve() == self.path.resolve(): raise ValueError('备份不能覆盖原数据库')
+        with self.connect() as db: self._backup_connection(db, destination)
 
     @contextmanager
     def connect(self):
@@ -119,7 +202,13 @@ class Store:
 
     def rows(self, sql, params=()):
         with self.connect() as db:
-            return [dict(r) for r in db.execute(sql, params).fetchall()]
+            rows = [dict(r) for r in db.execute(sql, params).fetchall()]
+        # A library binding retains its database filename when relocated. Tag
+        # complete asset records, including selection and learning projections.
+        for row in rows:
+            if {'id','album','path','role','size','mtime_ns','logical_key'} <= row.keys():
+                row['_library_id'] = self.path.name.casefold()
+        return rows
 
     def one(self, sql, params=()):
         rows = self.rows(sql, params)
@@ -140,18 +229,53 @@ class Store:
                 'SELECT j.* FROM journal j JOIN plans p ON p.id=j.plan_id WHERE p.album=? ORDER BY j.id DESC LIMIT ?', (album, limit))]
         return totals, rows
 
+    def has_interrupted_operations(self, album):
+        return bool(self.one("""SELECT p.id FROM plans p WHERE p.album=?
+            AND (p.state='running' OR EXISTS (SELECT 1 FROM journal j WHERE j.plan_id=p.id
+            AND j.state IN ('intent','restoring'))) LIMIT 1""", (album,)))
+
     def journal_source_asset(self, journal_id):
         record = self.one('SELECT * FROM journal WHERE id=?', (journal_id,))
         return self.one('SELECT id FROM assets WHERE path=?', (record['src'],)) if record else None
 
+    ASSET_QUERY = '''SELECT a.*,d.sha256 AS _sha256 FROM assets a LEFT JOIN digests d
+                     ON d.path=a.path AND d.size=a.size AND d.mtime_ns=a.mtime_ns'''
+
     def assets(self, album):
-        return self.rows("SELECT * FROM assets WHERE album=? AND present=1 ORDER BY path", (album,))
+        return self.rows(self.ASSET_QUERY+" WHERE a.album=? AND a.present=1 ORDER BY a.path", (album,))
 
     def asset(self, asset_id):
-        return self.one("SELECT * FROM assets WHERE id=?", (asset_id,))
+        return self.one(self.ASSET_QUERY+" WHERE a.id=?", (asset_id,))
 
-    def decide(self, ids, decision, context, source="manual"):
-        return self.decide_many({asset_id: decision for asset_id in ids}, context, source=source)
+    def decide(self, ids, decision, context, source="manual", *, expected=None,content=None):
+        return self.decide_many({asset_id: decision for asset_id in ids}, context, source=source,expected=expected,content=content)
+
+    @staticmethod
+    def invalidate_replaced_content(db,album,paths):
+        changed=[(path,) for path in paths]
+        db.executemany('DELETE FROM features WHERE path=?',changed)
+        db.executemany('DELETE FROM quality_cache WHERE path=?',changed)
+        db.executemany("UPDATE assets SET decision='pending' WHERE path=? AND protected=0",changed)
+        for table in ('reviews','decision_digests','feedback'):
+            db.executemany(f'DELETE FROM {table} WHERE asset_id IN (SELECT id FROM assets WHERE path=?)',changed)
+        for table in ('groups','analysis_runs','quality_runs'):
+            db.execute(f'DELETE FROM {table} WHERE album=?',(album,))
+
+    def record_content_replacement(self,aid,version,digest,path):
+        from .scanner import metadata
+        info=metadata(path);info['content_revision']=digest
+        stat=path.stat()
+        if (stat.st_size,stat.st_mtime_ns)!=tuple(version[2:4]):return
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute(self.ASSET_QUERY+' WHERE a.id=?',(aid,)).fetchone()
+            # Do not invalidate a newer snapshot already recorded by another
+            # task after this stale view was created.
+            if not row or decision_identity(row)!=tuple(version[:4]) or row['_sha256']!=version[4]:return
+            db.execute('UPDATE assets SET metadata=? WHERE id=?',(json.dumps(info,ensure_ascii=False),aid))
+            db.execute('INSERT OR REPLACE INTO digests VALUES (?,?,?,?)',(row['path'],row['size'],row['mtime_ns'],digest))
+            self.invalidate_replaced_content(db,row['album'],[row['path']])
+            self.sync_set_hashes(db)
 
     def review_stamps(self, album):
         rows = self.rows('''SELECT a.id,a.size,a.mtime_ns,a.decision,r.updated
@@ -163,6 +287,7 @@ class Store:
         scope = "album=? AND present=1 AND role='ordinary_jpeg' AND protected=0"
         with self.connect() as db:
             db.execute(f'DELETE FROM reviews WHERE asset_id IN (SELECT id FROM assets WHERE {scope})', (album,))
+            db.execute(f'DELETE FROM decision_digests WHERE asset_id IN (SELECT id FROM assets WHERE {scope})',(album,))
             return db.execute(f"UPDATE assets SET decision='pending' WHERE {scope} AND decision IN ('keep','delete')", (album,)).rowcount
 
     def clear_marks(self, album):
@@ -171,21 +296,32 @@ class Store:
                 WHERE album=? AND present=1 AND decision IN ('keep','delete')
                 AND role IN ('ordinary_jpeg','selected_jpeg','finished','extra_image') RETURNING id""", (album,))}
             db.executemany('DELETE FROM reviews WHERE asset_id=?', [(aid,) for aid in decisions])
+            db.executemany('DELETE FROM decision_digests WHERE asset_id=?',[(aid,) for aid in decisions])
             return decisions
 
-    def decide_many(self, decisions, context, source="manual"):
+    def decide_many(self, decisions, context, source="manual", *, expected=None,content=None):
         if source not in {"manual", "adopt"}: raise ValueError("无效操作来源")
         with self.connect() as db:
+            # The check and update must use the same write transaction, not a
+            # newer version of the file fetched after the user clicked.
+            db.execute("BEGIN IMMEDIATE")
             for asset_id, decision in decisions.items():
                 if decision not in {"pending", "keep", "delete"}:
                     raise ValueError("无效状态")
                 a = db.execute("SELECT * FROM assets WHERE id=? AND present=1", (asset_id,)).fetchone()
+                if expected is not None and (a is None or tuple(expected.get(asset_id,())[:4])!=decision_identity(a)):
+                    raise ValueError(STALE_DECISION)
                 if a is None:
                     raise ValueError("照片已不在当前目录")
                 if decision == "delete" and (a["protected"] or a["role"] != "ordinary_jpeg"):
                     raise ValueError("受保护或非普通 JPG，不能加入待删")
                 review_context=context.get(asset_id,'manual') if isinstance(context,dict) else context
                 if not isinstance(review_context,str): raise ValueError('无效复核上下文')
+                if decision!='delete':
+                    db.execute('DELETE FROM decision_digests WHERE asset_id=?',(asset_id,))
+                elif content and asset_id in content:
+                    db.execute('INSERT OR REPLACE INTO decision_digests VALUES (?,?,?,?)',
+                               (asset_id,a['size'],a['mtime_ns'],content[asset_id]))
                 prior=db.execute('SELECT * FROM feedback WHERE asset_id=?',(asset_id,)).fetchone()
                 # A repeated adoption cannot turn an explicit choice into an AI label.
                 if a['decision']==decision and prior and (prior['source']=='manual' or source=='adopt'):
@@ -236,6 +372,30 @@ class Store:
         if self.one("SELECT * FROM set_items WHERE asset_id=?", (asset_id,)):
             raise ValueError("请先从图集中移出这张图，再关联原片")
         self.execute("INSERT OR REPLACE INTO aliases VALUES (?,?)", (a["path"], source["logical_key"]))
+
+    # Current content identity is derived from the versioned digest cache.
+    # Keep the old nullable UNIQUE column synchronized for backwards-readable
+    # libraries, but never use it as the authority for a present file.
+    MEMBER_QUERY = """SELECT i.*,a.path,a.size,a.mtime_ns,a.present,
+        CASE WHEN a.present=1 THEN d.sha256 ELSE i.content_hash END AS current_hash
+        FROM set_items i JOIN assets a ON a.id=i.asset_id
+        LEFT JOIN digests d ON d.path=a.path AND d.size=a.size AND d.mtime_ns=a.mtime_ns"""
+
+    def member_rows(self, db=None):
+        if db is not None:
+            return [dict(row) for row in db.execute(self.MEMBER_QUERY)]
+        return self.rows(self.MEMBER_QUERY)
+
+    def sync_set_hashes(self, db):
+        rows = self.member_rows(db)
+        changes = [r for r in rows if r['present'] and r['current_hash'] != r['content_hash']]
+        # Clear stale values first, including hash swaps. If changed members
+        # now have identical content, retain both slots; current_hash exposes
+        # the conflict regardless of which row owns the compatibility value.
+        db.executemany('UPDATE set_items SET content_hash=NULL WHERE set_id=? AND slot=?',
+                       [(r['set_id'],r['slot']) for r in changes])
+        db.executemany('UPDATE OR IGNORE set_items SET content_hash=? WHERE set_id=? AND slot=?',
+                       [(r['current_hash'],r['set_id'],r['slot']) for r in changes if r['current_hash']])
 
     def feature_snapshot(self, album, version=None, *, asset_ids=None):
         query = """SELECT f.* FROM features f JOIN assets a ON a.path=f.path

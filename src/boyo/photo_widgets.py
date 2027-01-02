@@ -12,7 +12,8 @@ from PySide6.QtWidgets import (
 )
 
 from .fs import RAW_EXTS, checked
-from .imaging import load_preview, thumbnail_path
+from .store import decision_version, decision_content
+from .imaging import load_preview, thumbnail_path, content_revision
 from .thumbnail_geometry import card_geometry
 
 
@@ -251,9 +252,11 @@ def file_operation_locked(widget,store,root,asset):
     """The same file lock applies inside nested previews and plan dialogs."""
     parent=widget
     while parent is not None:
-        context=getattr(parent,'task_context',None)
-        if context and context['store'].path==store.path and Path(context['root'])==Path(root):
-            return asset['id'] in context.get('locked_ids',set()) or asset['logical_key'] in context.get('locked_keys',set())
+        contexts=getattr(parent,'task_contexts',None)
+        if contexts is not None:
+            return any(c['store'].path==store.path and Path(c['root'])==Path(root)
+                       and (asset['id'] in c.get('locked_ids',()) or asset['logical_key'] in c.get('locked_keys',()))
+                       for c in contexts)
         parent=parent.parent()
     return False
 
@@ -321,8 +324,9 @@ class PhotoCard(QFrame):
         from .thumbnail_loader import thumbnail_loader
         loader=thumbnail_loader()
         current=self.thumb_request
-        same=current is not None and current[0].home==runtime.home and current[1]==root and all(current[2][key]==asset[key] for key in ('id','path','size','mtime_ns'))
+        same=current is not None and current[0].home==runtime.home and current[1]==root and current[2]['id']==asset['id'] and thumbnail_path(runtime,current[2])==thumbnail_path(runtime,asset)
         self.filename=Path(asset['path']).name;self.name_label.setToolTip(asset['path'])
+        self.image_button.setAccessibleName('查看照片 '+self.filename)
         self.suggestion_text=suggestion;self.hint_label.setToolTip(suggestion)
         if not getattr(self,'compact',False):self.hint_label.setText(suggestion)
         if same:self.update_state(asset);self.update_image_geometry();return
@@ -384,6 +388,10 @@ class PhotoCard(QFrame):
     def update_state(self, asset):
         self.asset_snapshot=dict(asset)
         self.state_label.setText(STATE_NAMES[asset["decision"]] + ("　精选保护" if asset["protected"] else ""))
+        self.image_button.setAccessibleDescription(self.state_label.text())
+        self.keep_button.setAccessibleName('保留 '+self.filename)
+        self.delete_button.setAccessibleName('待删 '+self.filename)
+        self.pending_button.setAccessibleName('撤销决定 '+self.filename)
         if getattr(self,'compact',False):
             self.state_label.setText('已保护' if asset['protected'] else STATE_NAMES[asset['decision']])
             if self.property('decision')!=asset['decision']:
@@ -531,7 +539,7 @@ class PhotoPreviewDialog(QDialog):
         if not self.asset_ids:self.reject();return
         self.index=self.asset_ids.index(current) if current in self.asset_ids else min(index,len(self.asset_ids)-1)
         asset=self.indexed_assets().get(self.current_id) or self.store.asset(self.current_id)
-        signature=(asset['id'],asset['path'],asset['size'],asset['mtime_ns'])
+        signature=(asset['id'],asset['path'],asset['size'],asset['mtime_ns'],content_revision(asset))
         if signature!=getattr(self,'display_identity',None):self.show_current()
         else:
             self.asset=asset; self.update_info(); self.update_state()
@@ -558,7 +566,7 @@ class PhotoPreviewDialog(QDialog):
 
     def show_current(self):
         self.asset = asset = self.indexed_assets().get(self.current_id) or self.store.asset(self.current_id)
-        self.display_identity=(asset['id'],asset['path'],asset['size'],asset['mtime_ns'])
+        self.display_identity=(asset['id'],asset['path'],asset['size'],asset['mtime_ns'],content_revision(asset))
         self.previous_button.setEnabled(self.index > 0); self.next_button.setEnabled(self.index < len(self.asset_ids)-1)
         self.stop_loading()
         self.actual = False
@@ -572,7 +580,7 @@ class PhotoPreviewDialog(QDialog):
         self.read_error = ''
         self.load_token = self.loader.token()
         self.loader.request(self.load_token, self.asset['path'], None,
-                            root=Path(self.root), stamp=(self.asset['size'], self.asset['mtime_ns']), owner=self)
+                            root=Path(self.root), stamp=(self.asset['size'], self.asset['mtime_ns'],content_revision(self.asset)) if content_revision(self.asset) else (self.asset['size'],self.asset['mtime_ns']), owner=self)
         if self.load_token is not None:
             self.update_info(); self.update_state()
 
@@ -594,7 +602,9 @@ class PhotoPreviewDialog(QDialog):
         assets = self.indexed_assets()
         asset = assets.get(self.asset_ids[index])
         if asset and asset['present']:
-            self.loader.prefetch([(asset['path'], (asset['size'], asset['mtime_ns']))], root=Path(self.root), owner=self)
+            stamp=(asset['size'],asset['mtime_ns'])
+            if revision:=content_revision(asset):stamp=(*stamp,revision)
+            self.loader.prefetch([(asset['path'],stamp)], root=Path(self.root), owner=self)
 
     def action_asset(self):
         asset = self.displayed_asset or self.asset
@@ -647,8 +657,13 @@ class PhotoPreviewDialog(QDialog):
         btn = {"keep": self.keep_button, "delete": self.delete_button, "pending": self.pending_button}[decision]
         if not btn.isEnabled():
             return
+        # The visible image can be the previous frame during navigation or
+        # while a rescan replaces an asset. Freeze its version, not the DB's
+        # current version returned by action_asset().
+        visible = self.displayed_asset or self.asset
         asset = self.action_asset()
         aid = asset['id']
+        expected={aid:decision_version(visible)}
         try:
             if file_operation_locked(self,self.store,self.root,asset):
                 raise ValueError('此照片正在执行文件操作，请完成后再修改')
@@ -662,11 +677,11 @@ class PhotoPreviewDialog(QDialog):
                         self.update_state()
                         if error: self.state.setText('状态未保存　'+error)
 
-                self.decision_submit({aid: decision}, context, done=done)
+                self.decision_submit({aid: decision}, context, done=done,expected=expected)
                 self.decision_saves[aid] = self.decision_saves.get(aid, 0) + 1
                 self.update_state(asset)
                 return
-            self.store.decide([aid], decision, context)
+            self.store.decide([aid], decision, context,expected=expected,content=decision_content(self.root,{aid:decision},expected,self.store))
         except ValueError as exc:
             QMessageBox.warning(self, "未修改状态", str(exc)); return
         saved = self.store.asset(aid)

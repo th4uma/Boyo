@@ -47,6 +47,18 @@ class QualityTests(unittest.TestCase):
             again=self.screen()
             self.assertEqual(again['cached'],1); self.assertFalse(again['reused_results'])
 
+    def test_similarity_analysis_reuses_measured_focus_from_quality_pass(self):
+        from boyo.analysis import analyze
+        scene().save(self.album/'jpg/photo.jpg')
+        self.screen()
+        with patch('boyo.quality.focus_measurements',side_effect=AssertionError('focus already measured')):
+            result=analyze(self.store,self.runtime,self.root,self.album.name,self.settings,lambda *args:None,Control())
+        self.assertFalse(result['cancelled'])
+        self.assertEqual(result['failures'],[])
+        asset=self.store.assets(self.album.name)[0]
+        self.assertIn('acutance',self.store.feature(asset)['metrics'])
+        self.assertIn('phash',self.store.feature(asset))
+
     def test_blur_and_exposure_are_independent_and_flat_gray_is_not_bad(self):
         for name,color in [('black','black'),('white','white'),('flat','gray')]:
             Image.new('RGB',(1200,900),color).save(self.album/'jpg'/f'{name}.jpg')
@@ -115,6 +127,18 @@ class QualityTests(unittest.TestCase):
             self.assertTrue(result['cancelled']); self.assertLessEqual(extraction.call_count,2)
         self.assertEqual(self.store.quality_report(self.album.name),prior)
         self.assertEqual(len(list((self.album/'jpg').iterdir())),8)
+
+    def test_opencv_thread_setting_is_initialized_once_across_workers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import Mock
+        import sys
+        from boyo import vision
+        fake=Mock()
+        with patch.object(vision,'_cv',None),patch.dict(sys.modules,{'cv2':fake}):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                values=list(pool.map(lambda _:vision.opencv(),range(64)))
+            self.assertTrue(all(value is fake for value in values))
+            fake.setNumThreads.assert_called_once_with(1)
 
     def test_quality_button_runs_without_duplicate_analysis(self):
         from PySide6.QtWidgets import QApplication

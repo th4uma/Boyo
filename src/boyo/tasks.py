@@ -4,6 +4,10 @@ import threading
 import time
 
 
+class TaskCancelled(ValueError):
+    """A cooperative stop, not a disk error or invalid user input."""
+
+
 class Control:
     def __init__(self):
         self.cancel = threading.Event(); self.pause = threading.Event()

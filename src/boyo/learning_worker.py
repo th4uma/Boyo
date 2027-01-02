@@ -74,15 +74,23 @@ class Budget:
 
 def main():
     parser=argparse.ArgumentParser()
-    for name in ('database','home','root','result'): parser.add_argument('--'+name,type=Path,required=True)
-    parser.add_argument('--force',action='store_true')
-    args=parser.parse_args()
-    # Set limits before importing numpy/sklearn/torch.
-    for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
-        os.environ[name]='1'
-    os.environ['HF_HUB_OFFLINE']='1'
-    os.environ['HF_HUB_DISABLE_TELEMETRY']='1'
-    sys.pycache_prefix=os.environ.get('PYTHONPYCACHEPREFIX',str(args.home/'cache'/'pycache'))
+    for name in ('database', 'root', 'result'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    # Keep the explicit home option for existing development invocations only.
+    parser.add_argument('--home', type=Path)
+    parser.add_argument('--force', action='store_true')
+    args = parser.parse_args()
+    from .runtime_paths import prepare_runtime, runtime_home
+    home = runtime_home().resolve()
+    if getattr(sys, 'frozen', False):
+        if ((args.home is not None and args.home.resolve() != home)
+                or args.database.resolve().parent != (home / 'data').resolve()
+                or args.result.resolve().parent != (home / 'tmp').resolve()):
+            parser.error('便携版后台任务必须使用程序自己的 local 目录。')
+    elif args.home is not None:
+        home = args.home.resolve()
+    args.home = home
+    prepare_runtime(home)
     if os.name=='nt':
         import ctypes
         kernel=ctypes.WinDLL('kernel32',use_last_error=True)

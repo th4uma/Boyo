@@ -24,7 +24,7 @@ class AutomaticLearningTests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory(prefix='boyo-auto-')
         self.owner=QObject(); self.owner.root=Path(self.tmp.name)
         self.owner.runtime=Runtime(self.owner.root/'local'); self.owner.runtime.prepare()
-        self.owner.store=Store(self.owner.runtime.db_path)
+        self.owner.store=Store(self.owner.runtime.home/'data'/'test-library.sqlite3')
         self.learner=AutoLearning(self.owner); self.learner.timer.stop()
 
     def tearDown(self):
@@ -53,7 +53,10 @@ class AutomaticLearningTests(unittest.TestCase):
             self.assertIsNotNone(self.learner.process)
             started=self.learner.process
             self.assertEqual(started.program(),sys.executable)
-            self.assertEqual(started.processEnvironment().value('OMP_NUM_THREADS'),'1')
+            self.assertEqual(started.arguments()[:3],
+                             ['-B', str(Path(__file__).resolve().parents[1]/'launcher.py'), '--learning-worker'])
+            self.assertEqual(started.processEnvironment().value('BOYO_LOCAL'), str(self.owner.runtime.home))
+            self.assertNotIn('--home', started.arguments())
             deadline=time.monotonic()+30
             ticks=0
             while self.learner.process is not None and time.monotonic()<deadline:

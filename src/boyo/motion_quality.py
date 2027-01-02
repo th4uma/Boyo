@@ -6,7 +6,8 @@ and demand evidence in multiple textured native-resolution patches.
 
 
 def patch_motion(gray):
-    import cv2
+    from .vision import opencv
+    cv2 = opencv()
     import numpy as np
     gx=cv2.Sobel(gray,cv2.CV_32F,1,0,ksize=3)/8
     gy=cv2.Sobel(gray,cv2.CV_32F,0,1,ksize=3)/8

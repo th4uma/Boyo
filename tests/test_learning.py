@@ -15,7 +15,7 @@ class LearningTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="boyo-learning-")
         self.runtime = Runtime(Path(self.tmp.name)); self.runtime.prepare()
-        self.store = Store(self.runtime.db_path)
+        self.store = Store(self.runtime.home/'data'/'test-library.sqlite3')
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -82,10 +82,11 @@ class LearningTests(unittest.TestCase):
         self.assertGreater(result["accuracy"], result["baseline"])
         a = {"quality": 0.5, "vector": [0.9, 0, 0, 0, 0, 0, 0, 0, 0]}
         b = {"quality": 0.5, "vector": [0.1, 0, 0, 0, 0, 0, 0, 0, 0]}
-        self.assertGreater(personal_score(self.runtime, a), personal_score(self.runtime, b))
+        model = load_model(self.runtime, self.store.path)
+        self.assertGreater(personal_score(a, model), personal_score(b, model))
         # Verify the actual deployed blend, not just a classifier's abstract accuracy.
         a['quality']=.2; b['quality']=.8
-        self.assertGreater(personal_score(self.runtime,a),personal_score(self.runtime,b))
+        self.assertGreater(personal_score(a, model), personal_score(b, model))
 
     def test_adoption_alone_is_not_training_and_manual_confirmation_upgrades_signal(self):
         keep=self.photo('A','keep','keep','group','adopt')
@@ -149,11 +150,16 @@ class LearningTests(unittest.TestCase):
         self.photo('A','one','keep')
         with patch.object(self.store,'feedback_revision',side_effect=[1,2]):
             self.assertTrue(train(self.store,self.runtime)['stale'])
-        self.assertFalse(model_path(self.runtime).exists())
+        self.assertFalse(model_path(self.runtime,self.store.path).exists())
 
     def test_models_are_separate_for_each_workspace(self):
         other=Store(self.runtime.home/'data'/'library-other.sqlite3')
         self.assertNotEqual(model_path(self.runtime,self.store.path),model_path(self.runtime,other.path))
+        with self.assertRaises(TypeError):
+            model_path(self.runtime)
+        with self.assertRaises(TypeError):
+            load_model(self.runtime)
+        self.assertIsNone(load_model(self.runtime, other.path))
         model_path(self.runtime,self.store.path).parent.mkdir(parents=True,exist_ok=True)
         model_path(self.runtime,self.store.path).write_text('{broken',encoding='utf-8')
         self.assertIsNone(load_model(self.runtime,self.store.path))

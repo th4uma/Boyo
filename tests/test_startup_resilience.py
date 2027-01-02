@@ -41,6 +41,16 @@ class StartupResilienceTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()), {"new": True})
             self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
+    def test_settings_flush_failure_preserves_original_and_cleans_temporary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "binding.json"
+            path.write_bytes(b'{"old":true}')
+            with patch("boyo.settings_io.os.fsync", side_effect=OSError("disk unavailable")):
+                with self.assertRaises(OSError):
+                    atomic_json(path, {"new": True})
+            self.assertEqual(path.read_bytes(), b'{"old":true}')
+            self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
     def test_persistent_sharing_violation_keeps_original(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "binding.json"
@@ -75,6 +85,20 @@ class StartupResilienceTests(unittest.TestCase):
             finally:
                 instance.close()
             self.assertFalse(lock.exists())
+
+    def test_cli_scan_requires_explicit_or_remembered_gallery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            runtime = root / "tool/local"
+            album = root / "gallery/album"
+            album.mkdir(parents=True)
+            launcher = Path(__file__).resolve().parents[1] / "launcher.py"
+            env = {**os.environ, "BOYO_LOCAL": str(runtime), "QT_QPA_PLATFORM": "offscreen"}
+            proc = subprocess.run([sys.executable, str(launcher), "--scan", str(album)],
+                                  env=env, capture_output=True, timeout=25)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(list((runtime / "data").iterdir()), [])
+            self.assertFalse((runtime / "settings/settings.json").exists())
 
     def test_duplicate_gui_does_not_read_or_repair_settings(self):
         with tempfile.TemporaryDirectory() as folder:

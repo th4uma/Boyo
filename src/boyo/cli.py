@@ -31,7 +31,9 @@ def main():
     parser.add_argument("--view", choices=["图库", "精简复核", "文件整理", "图集", "学习与资源"], help=argparse.SUPPRESS)
     args = parser.parse_args()
     runtime = Runtime.default(); runtime.prepare()
-    logging.basicConfig(filename=runtime.home / "logs" / "app.log", level=logging.INFO, encoding="utf-8")
+    from logging.handlers import RotatingFileHandler
+    logging.basicConfig(handlers=[RotatingFileHandler(runtime.home / "logs" / "app.log",
+                        maxBytes=2*1024*1024, backupCount=3, encoding="utf-8")], level=logging.INFO)
     if args.scan:
         from PySide6.QtCore import QLockFile
         lock=QLockFile(str(runtime.home/"tmp/gui.lock"));lock.setStaleLockTime(0)
@@ -44,7 +46,10 @@ def main():
             settings = runtime.settings()
             logging.info('启动阶段：设置读取完成 %.3f 秒',time.perf_counter()-started)
             from .scanner import Scanner
-            root = (args.workspace or Path(settings["workspace"])).resolve(strict=True)
+            selected = args.workspace or settings.get("workspace")
+            if not selected:
+                raise ValueError("尚未选择图库，请使用 --workspace 指定图库总目录。")
+            root = Path(selected).resolve(strict=True)
             store = open_workspace(runtime, root)
             result = Scanner(store, root).scan(args.scan)
             if args.analyze and result["complete"]:
@@ -75,7 +80,7 @@ def main():
     if instance and not instance.claim(confirm_recovery):
         logging.info("重复启动或已取消恢复启动锁")
         return
-    # Migration may write settings: acquire the GUI lock before reading them.
+    # Acquire the GUI lock before opening or updating local state.
     try:
         settings = runtime.settings()
     except Exception:
@@ -103,15 +108,13 @@ def main():
     if args.album: settings["last_album"] = args.album
     if settings.get("workspace") != str(root) or not (runtime.home / "settings" / "settings.json").exists():
         settings["workspace"] = str(root); runtime.save_settings(settings)
-    window = MainWindow(store, runtime, root, settings, defer_loading=True)
+    window = MainWindow(store, runtime, root, settings, defer_loading=True, initial_view=args.view)
     logging.info('启动阶段：界面构建完成 %.3f 秒',time.perf_counter()-started)
     window.ready.connect(lambda:logging.info('当前页面可操作：%.3f 秒',time.perf_counter()-started))
     if instance:
         def activate():
             window.showNormal(); window.raise_(); window.activateWindow()
         instance.activationRequested.connect(activate)
-    if args.view:
-        window.tabs.setCurrentIndex(["图库", "精简复核", "文件整理", "图集", "学习与资源"].index(args.view))
     window.show()
     logging.info("主窗口已显示：%.3f 秒；分析库未预加载", time.perf_counter()-started)
     if not args.screenshot:

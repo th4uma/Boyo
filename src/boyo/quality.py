@@ -7,7 +7,7 @@ import json
 from .fs import checked
 from .imaging import load_preview, thumbnail_path
 from .tasks import worker_count
-from .vision import focus_metrics
+from .vision import focus_metrics, opencv
 from .screening import is_secondary, SECONDARY
 
 QUALITY_VERSION = 'focus-native-patches-motion-v4'
@@ -16,9 +16,8 @@ SENSITIVITIES = ('仅明显问题', '标准', '多找可疑')
 
 def focus_measurements(image):
     """Overview plus sampled original-resolution detail; no subject recognition."""
-    import cv2
+    cv2 = opencv()
     import numpy as np
-    cv2.setNumThreads(1)
     measured = focus_metrics(image)
     width, height = image.size
     from .motion_quality import patch_motion,summarize_motion

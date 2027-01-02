@@ -3,15 +3,14 @@ import hashlib
 import json
 
 from .imaging import hash_distance, thumbnail_path
-from .vision import MATCH_VERSION, Matcher, is_duplicate, is_related
+from .vision import MATCH_VERSION, Matcher, is_duplicate, is_related, opencv
 from .screening import SECONDARY_STRENGTH
 
 
 def find_neighbors(store, runtime, album, assets, features, strength, progress, control,review_neighbors=None, *, scoped=False):
-    import cv2
+    opencv()
     import numpy as np
     from sklearn.neighbors import NearestNeighbors
-    cv2.setNumThreads(1)  # Outer extraction pool owns parallelism; no nested thread storm.
     neighbors={a['id']:{} for a in assets}
     if review_neighbors is not None: review_neighbors.update({a['id']:{} for a in assets})
     if len(assets)<2: return neighbors
@@ -43,15 +42,14 @@ def find_neighbors(store, runtime, album, assets, features, strength, progress, 
     thumbs = [thumbnail_path(runtime,a) for a in assets]
     def pair_key(i,j):
         return hashlib.sha256((MATCH_VERSION+'|'+ '|'.join(sorted((thumbs[i].name,thumbs[j].name)))).encode()).hexdigest()
-    if scoped:
-        keys = {pair:pair_key(*pair) for pair in pairs}
-        values = list(keys.values())
-        rows = []
-        for start in range(0,len(values),500):
-            part=values[start:start+500]
-            rows.extend(store.rows('SELECT cache_key,data FROM pair_matches WHERE cache_key IN ('+','.join('?' for _ in part)+')', part))
-    else:
-        rows = store.rows('SELECT cache_key,data FROM pair_matches WHERE album=?',(album,))
+    # Only load keys needed by this pass; historic photo revisions otherwise
+    # make each album's pair cache increasingly expensive to deserialize.
+    keys = {pair:pair_key(*pair) for pair in pairs}
+    values = list(keys.values())
+    rows = []
+    for start in range(0,len(values),500):
+        part=values[start:start+500]
+        rows.extend(store.rows('SELECT cache_key,data FROM pair_matches WHERE cache_key IN ('+','.join('?' for _ in part)+')', part))
     cache={r['cache_key']:json.loads(r['data']) for r in rows}
     matcher=Matcher(); writes=[]
     def flush():
@@ -64,7 +62,7 @@ def find_neighbors(store, runtime, album, assets, features, strength, progress, 
             if not control.checkpoint(): return None
             a,b=assets[i],assets[j]; fa,fb=features[a['id']],features[b['id']]
             pa,pb=thumbs[i],thumbs[j]
-            key=keys[i,j] if scoped else pair_key(i,j)
+            key=keys[i,j]
             exact=fa.get('sha256') and fa['sha256']==fb.get('sha256')
             if exact:
                 evidence={'method':'exact','reason':'文件内容完全相同'}
@@ -88,4 +86,15 @@ def find_neighbors(store, runtime, album, assets, features, strength, progress, 
             progress(index+1,len(pairs),f'构图几何校验 {index+1}/{len(pairs)}')
     finally:
         flush(); matcher.load.cache_clear()
+    if not scoped:
+        # Keep room for alternate screening strengths, but bound obsolete
+        # regenerable pair records after a complete whole-album pass.
+        limit = max(10000, 3*len(keys))
+        count = store.one('SELECT COUNT(*) AS n FROM pair_matches WHERE album=?',(album,))['n']
+        if count > limit:
+            retained=set(keys.values())
+            with store.connect() as db:
+                stale=[r['cache_key'] for r in db.execute('SELECT cache_key FROM pair_matches WHERE album=? ORDER BY rowid',(album,))
+                       if r['cache_key'] not in retained][:count-limit]
+                db.executemany('DELETE FROM pair_matches WHERE cache_key=?',[(key,) for key in stale])
     return neighbors

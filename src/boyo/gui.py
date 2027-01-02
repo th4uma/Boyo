@@ -4,15 +4,16 @@ import sys
 from pathlib import Path
 from PySide6.QtCore import QSize,Qt,QTimer,Signal,Slot,QItemSelectionModel,QSignalBlocker
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication,QAbstractItemView,QAbstractSpinBox,QComboBox,QFileDialog,QInputDialog,QLineEdit,QListWidgetItem,QMainWindow,QMenu,QMessageBox,QTableWidgetItem,QTextEdit,QVBoxLayout,QWidget
+from PySide6.QtWidgets import QApplication,QAbstractItemView,QAbstractSpinBox,QComboBox,QDialog,QDialogButtonBox,QFileDialog,QInputDialog,QLabel,QLineEdit,QListWidgetItem,QMainWindow,QMenu,QMessageBox,QTableWidgetItem,QTextEdit,QVBoxLayout,QWidget
 from .library_loader import LibraryLoader,list_albums,read_review
 from .decision_writer import DecisionWriter
 from .file_workflow import FileWorkflow
-from .task_scheduler import TaskScheduler,READ_TASKS,SELECT_TASKS,SPLIT_TASK
+from .task_scheduler import TaskScheduler,TaskThread,READ_TASKS,SELECT_TASKS,SPLIT_TASK
 from .collections import Collections
 from .photo_widgets import PhotoCard,PhotoPreviewDialog,file_operation_locked
 from .plan_dialog import PlanDialog
 from .scanner import Scanner
+from .store import decision_version, decision_content, STALE_DECISION
 from .thumbnail_loader import thumbnail_loader
 from .grouping import REVIEW_LIMIT,group_members,group_references,member_context,decision_contexts
 from .auto_learning import AutoLearning
@@ -39,10 +40,11 @@ class MainWindow(QMainWindow):
     read_ready=Signal(object,object,object)
     ready=Signal()
 
-    def __init__(self, store, runtime, root, settings, defer_loading=False):
+    def __init__(self, store, runtime, root, settings, defer_loading=False, initial_view=None):
         super().__init__()
-        self.native_ready=False;self.native_set_members={}
+        self.native_ready=False;self.native_set_members={};self.native_set_conflicts={}
         self.asynchronous=defer_loading;self.restoring=False;self.closing=False;self.dirty=set()
+        self.initial_view=initial_view
         self.loaded=False;self.first_paint=False
         self.library_loader=LibraryLoader()
         self.read_ready.connect(self.finish_refresh,Qt.ConnectionType.QueuedConnection)
@@ -71,7 +73,10 @@ class MainWindow(QMainWindow):
         owners=(self.gallery_thumb_owner,self.set_thumb_owner,self.quality_thumb_owner,self.set_candidate_thumb_owner)
         self.destroyed.connect(lambda:[loader.cancel(owner) for owner in owners])
         self.collections=Collections(store,root)
-        self.setWindowTitle(APP_TITLE);self.setWindowIcon(app_icon());self.resize(1400,900);self.setMinimumSize(1000,680)
+        self.setWindowTitle(APP_TITLE);self.setWindowIcon(app_icon())
+        self.setMinimumSize(800,480)
+        available=self.screen().availableGeometry()
+        self.resize(min(1400,available.width()),min(900,available.height()))
         self.setStyleSheet(BOYO_STYLE)
         build_ui(self)
         self.auto_learning=AutoLearning(self);self.auto_learning.updated.connect(self.learning_updated)
@@ -95,15 +100,17 @@ class MainWindow(QMainWindow):
 
     @property
     def thread(self):
-        return self.tasks.thread
+        # Prefer the workspace on screen; a background worker still counts as busy.
+        return next((job for job in self.tasks.running if self.context_matches(job.context)),
+                    next(iter(self.tasks.running), None))
 
     @property
-    def control(self):
-        return self.tasks.control
+    def task_contexts(self):
+        return tuple(job.context for job in self.tasks.running)
 
     @property
     def task_context(self):
-        return self.tasks.context
+        return self.thread.context if self.thread is not None else None
 
     @property
     def decision_pool(self):
@@ -242,6 +249,9 @@ class MainWindow(QMainWindow):
             if self.file_panels:self.refresh_journal()
         if context['restore']:self.restore_work_position()
         else:self.refresh_page(self.tabs.currentIndex())
+        if self.initial_view:
+            view,self.initial_view=self.initial_view,None
+            self.navigate_initial_view(view)
         if self.settings_dialog.isVisible():self.refresh_page(4)
         self.deferred_results=False;self.new_results_button.hide()
         if position and self.context_matches(position['context']):
@@ -255,6 +265,7 @@ class MainWindow(QMainWindow):
             self._view_refresh_serial=getattr(self,'_view_refresh_serial',0)+1;serial=self._view_refresh_serial
             QTimer.singleShot(0,lambda:self.restore_view_position(position) if serial==self._view_refresh_serial and self.context_matches(position['context']) else None)
         self.update_busy_controls(all_viewers=True)
+        self.show_running_status()
         self.load_visible_thumbnails()
         if self.status.text()==f'正在读取{self.album or "工作区"}':self.status.clear()
         self.loaded=True;self.update()
@@ -330,13 +341,21 @@ class MainWindow(QMainWindow):
 
     def apply_decisions(self,decisions,context,source='manual'):
         self.check_decision_locks(decisions)
-        self.store.decide_many(decisions, context, source=source)
+        expected=self.decision_versions(decisions,self.current_context())
+        self.store.decide_many(decisions, context, source=source,expected=expected,
+                               content=decision_content(self.root,decisions,expected,self.store))
         self.decisions_changed(decisions,source)
 
-    def submit_decisions(self, decisions, context, source='manual', done=None, target=None):
+    def decision_versions(self, ids, target):
+        assets=self.asset_by_id if self.context_matches(target) else {aid:target['store'].asset(aid) for aid in ids}
+        return {aid:decision_version(assets[aid]) for aid in ids if assets.get(aid)}
+
+    def submit_decisions(self, decisions, context, source='manual', done=None, target=None, *, expected=None):
         if not decisions: return
+        target=target or self.current_context()
         self.check_decision_locks(decisions,target)
-        self.submit_review(lambda: (decisions, context), source, done, ids=decisions,target=target)
+        if expected is None: expected=self.decision_versions(decisions,target)
+        self.submit_review(lambda: (decisions, context), source, done, ids=decisions,target=target,expected=expected)
 
     def check_decision_locks(self,decisions,target=None):
         target=target or self.current_context()
@@ -344,11 +363,11 @@ class MainWindow(QMainWindow):
         locked=[aid for aid in decisions if assets.get(aid) and file_operation_locked(self,target['store'],target['root'],assets[aid])]
         if locked:raise ValueError('这些照片正在执行文件操作，完成后可继续决定')
 
-    def submit_review(self, prepare, source, done=None, *, ids=(),target=None,persist=True):
+    def submit_review(self, prepare, source, done=None, *, ids=(),target=None,persist=True,expected=None):
         target=target or self.current_context()
         self.status.setText('正在保存照片状态…')
         self.auto_learning.changed(source='adopt')
-        self.decisions.submit(target,prepare,source,done,ids=ids,persist=persist)
+        self.decisions.submit(target,prepare,source,done,ids=ids,persist=persist,expected=expected)
 
     def clear_marks(self):
         if not self.album:return
@@ -367,7 +386,10 @@ class MainWindow(QMainWindow):
         if not error and self.read_context and key==(self.read_context['store'].path,self.read_context['album']):self.library_loader.changes.update(decisions)
         if key == (self.store.path, self.album):
             if not error and decisions: self.decisions_changed(decisions, source)
-            if error: self.status.setText('照片状态未保存　'+error)
+            if error:
+                if error==STALE_DECISION and (not self.read_context or self.context_matches(self.read_context)):
+                    self.refresh()
+                self.status.setText('照片状态未保存　'+error)
             elif self.saving_decisions[key]: self.status.setText('正在保存照片状态…')
             elif decisions: self.status.setText('照片状态已保存')
             else: self.status.setText('本组没有可采纳的有效建议')
@@ -391,6 +413,8 @@ class MainWindow(QMainWindow):
             context['locked_keys']=set()
         request=(fn,callback,context)
         state=self.tasks.submit(request)
+        if state=='stopping':
+            self.status.setText('任务正在取消');return False
         if state=='full':
             self.queue_label.setText('队列已满（4 项），请完成或取消后重试')
             return False
@@ -398,7 +422,7 @@ class MainWindow(QMainWindow):
             if kind in SELECT_TASKS:
                 self.status.setText(f'{kind}　等待当前任务退出文件检查…')
             self.queue_label.setText(f'排队 {len(self.task_queue)} 项')
-            if self.thread is None:self.start_next_request()
+            self.start_next_request()
         else:self.start_request(request)
         return True
 
@@ -414,7 +438,14 @@ class MainWindow(QMainWindow):
 
     @Slot(int,int,str)
     def task_progress(self,n,total,label):
-        if self.tasks.restart_read:return
+        job=self.sender()
+        if isinstance(job,TaskThread):
+            if job not in self.tasks.running or job.restart or job.control.cancel.is_set():return
+            job.last_progress=(n,total,label)
+            if job is not self.thread:return
+        self.render_progress(n,total,label)
+
+    def render_progress(self,n,total,label):
         validating=label.startswith('执行前内容校验 ')
         if validating:self.progress.setRange(0,0)
         elif total>0:self.progress.setRange(0,100);self.progress.setValue(int(100*n/max(total,1)))
@@ -424,18 +455,29 @@ class MainWindow(QMainWindow):
         self.status.setText(f"{context['album']}　{context.get('kind','任务')}　{label}{count}")
         self.status.setToolTip(self.status.text())
 
-    @Slot(object)
-    def task_success(self, result):
-        self.tasks.result = result
-
     @Slot()
     def task_finished(self):
-        context,result,callback,restart=self.tasks.finish()
-        if restart:
+        job=self.sender()
+        if job not in self.tasks.running:return
+        context,result,callback=job.context,job.result,job.request[1]
+        self.tasks.finish(job)
+        try:
+            self.completion_context=context
+            if job.error is not None:
+                self.show_error(job.error)
+            elif job.skipped and not job.restart:
+                self.file_workflow.cancel_queued([job.request])
+                self.status.setText(f"{context['album']}　{context['kind']}　已取消")
+            elif not job.restart:
+                self.deliver_task_result(context,result,callback)
+        finally:
+            self.completion_context=None
             self.start_next_request()
-            return
-        self.set_busy(False);self.pause_button.setText('暂停')
-        changes_files=context['kind'] in {'执行文件清单','恢复文件',*SELECT_TASKS}
+            self.set_busy(bool(self.tasks.running))
+            self.show_running_status()
+
+    def deliver_task_result(self,context,result,callback):
+        changes_files=context['kind'] in {'执行文件清单','恢复文件','核对中断记录',*SELECT_TASKS}
         if result is not None:
             read=context['kind'] in READ_TASKS
             same=self.context_matches(context,self.read_context)
@@ -444,7 +486,6 @@ class MainWindow(QMainWindow):
             elif same and (changes_files or context.get('operation_key')):self.refresh()
             if changes_files:
                 self.file_workflow.invalidate_album(context)
-            self.completion_context=context
             if callback:self.safe(lambda:callback(result))
             elif read:
                 self.status.setText(f"{context['album']}　分析完成，结果已自动更新" if not result.get('cancelled') else f"{context['album']}　已取消，完整旧结果保留")
@@ -453,23 +494,35 @@ class MainWindow(QMainWindow):
                 if isinstance(result,dict) and 'done' in result:
                     message=f"实际完成 {result['done']}/{result['total']} 个文件　{result['state']}"+('　'+result['error'] if result.get('error') else '')
                 self.status.setText(f"{context['album']}　{context['kind']}　{message}")
-            self.completion_context=None
             if not self.status.text().startswith(str(context['album'])):self.status.setText(str(context['album'])+'　'+self.status.text())
             if read:self.auto_learning.data_ready()
         elif self.context_matches(context) and changes_files:self.refresh()
-        self.update_busy_controls()
-        if self.task_queue:QTimer.singleShot(0,self.start_next_request)
+    def show_running_status(self):
+        job=self.thread
+        if job is None:return
+        self.pause_button.setText('继续' if job.control.pause.is_set() else '暂停')
+        self.pause_button.setEnabled(not job.control.cancel.is_set())
+        self.cancel_button.setEnabled(not self.tasks.stopping)
+        if self.tasks.stopping:
+            self.status.setText('正在取消，当前文件处理完毕后停止')
+        elif job.last_progress:
+            self.render_progress(*job.last_progress)
+        else:
+            self.progress.setRange(0,0)
+            self.status.setText(f"{job.context['album']}　{job.context['kind']}　正在处理")
 
     def pause(self):
-        if self.control:
-            if self.control.pause.is_set():
-                self.control.pause.clear(); self.pause_button.setText("暂停")
-            else:
-                self.control.pause.set(); self.pause_button.setText("继续")
+        job=self.thread
+        if job and not job.control.cancel.is_set():
+            if job.control.pause.is_set():job.control.pause.clear()
+            else:job.control.pause.set()
+            self.show_running_status()
 
     def cancel(self):
-        if self.tasks.cancel():
-            self.status.setText("正在等待当前文件完成，随后取消……")
+        self.file_workflow.cancel_queued(self.tasks.cancel_all())
+        self.delete_after_save=None
+        self.update_busy_controls(all_viewers=True)
+        self.show_running_status()
 
     def scan(self):
         album = self.album
@@ -596,7 +649,7 @@ class MainWindow(QMainWindow):
         self.group_data,self.group_rows=review_projection(groups,self.asset_by_id)
         self.group_list.set_groups(self.group_data,self.asset_by_id)
         self.group_list.blockSignals(False)
-        self.compare.setMinimumWidth(560 if self.group_data else 444)
+        self.compare.setMinimumWidth(444)
         if self.group_data:
             self.group_list.setCurrentRow(review_anchor(self.group_data,previous,anchor_group,anchor_photo))
         else:
@@ -655,16 +708,18 @@ class MainWindow(QMainWindow):
     def update_review_summary(self):
         g = self.current_group()
         if not g: return
-        valid_refs={aid for aid in group_references(g) if self.asset_by_id.get(aid) and self.asset_by_id[aid]['decision']!='delete'}
+        from .screening import evidence_matches_asset
+        valid_refs={aid for aid in group_references(g) if self.asset_by_id.get(aid) and self.asset_by_id[aid]['decision']!='delete'
+                    and evidence_matches_asset(g,self.asset_by_id[aid])}
         secondary=g.get('screening_mode')=='secondary-v1'
-        actionable=False if secondary else any(self.asset_by_id[aid]['decision']=='pending' for aid in valid_refs)
+        actionable=False
         for member in g['candidates']:
             a=self.asset_by_id.get(member['id'])
             eligible=(a and a['decision'] in {'pending','keep'} and not a['protected'] and a['role']=='ordinary_jpeg'
                       and a['id'] not in getattr(self,'secondary_resolved_ids',set())) if secondary else (a and a['decision']=='pending')
-            if eligible and member.get('reference',g['keep']) in valid_refs: actionable=True
+            if eligible and evidence_matches_asset(g,a) and member.get('reference',g['keep']) in valid_refs: actionable=True
         self.adopt_button.setEnabled(bool(g.get('kind')!='quality' and actionable))
-        self.adopt_button.setToolTip('只给未决定项采用建议；每张候选必须有仍保留的直接参照。参照已待删的候选需逐张决定。')
+        self.adopt_button.setToolTip('照片变化或旧分析缺少校验记录时，请重新分析。仅采纳当前仍有有效直接参照的建议。')
 
     def accept_group(self):
         group=self.current_group()
@@ -673,7 +728,8 @@ class MainWindow(QMainWindow):
         try:self.check_decision_locks(group_members(group))
         except ValueError as exc:self.show_error(exc);return
         prepare=lambda: adoption_decisions(store,root,album,group)
-        self.submit_review(prepare,'adopt',ids=group_members(group))
+        ids=group_members(group)
+        self.submit_review(prepare,'adopt',ids=ids,expected=self.decision_versions(ids,self.current_context()))
 
     def review_photo_decide(self, aid, decision):
         g = self.current_group()
@@ -774,6 +830,7 @@ class MainWindow(QMainWindow):
         selected_id=selected.text() if selected else None;scroll=self.journal.verticalScrollBar().value() if same else 0
         self.history_context=context
         totals,rows=self.store.journal_page(self.album,self.history_limit)
+        self.history_interrupted = self.store.has_interrupted_operations(self.album)
         self.journal.blockSignals(True);self.journal.setUpdatesEnabled(False);self.journal.setRowCount(len(rows))
         states={'done':'已完成','restored':'已恢复','intent':'待核对','failed':'未完成','restoring':'恢复中'}
         current=-1
@@ -790,6 +847,15 @@ class MainWindow(QMainWindow):
         self.history_more.setVisible(len(rows)<total);self.history_stack.setCurrentIndex(0 if rows else 1)
         self.update_history_controls()
 
+    def reconcile_interrupted(self):
+        if not self.album or self.album_is_moving():
+            return
+        context = self.current_context()
+        def finished(result):
+            self.status.setText(f"已核对 {result['repaired']} 条，{result['manual']} 条需人工确认" +
+                                ('，已取消其余核对' if result['cancelled'] else ''))
+        self.run_task(self.file_workflow.reconcile_job(context), finished, kind='核对中断记录', context=context)
+
     def restore_item(self):
         row=self.journal.currentRow()
         if row<0:return
@@ -799,20 +865,33 @@ class MainWindow(QMainWindow):
         self.run_task(self.file_workflow.restore_job(context,journal_id),kind='恢复文件',locked_ids=[asset['id']] if asset else (),context=context)
 
     def selected_set(self):
-        return self.set_picker.currentData()
+        item=self.set_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
 
-    def refresh_sets(self):
+    def refresh_sets(self, preferred=None):
         self.dirty.discard(3)
-        previous=self.selected_set();entries=self.collections.list(self.album)
-        self.set_picker.blockSignals(True);self.set_list.blockSignals(True);self.set_picker.clear();self.set_list.clear()
+        previous=preferred or self.selected_set();entries=self.collections.list(self.album)
+        self.set_list.blockSignals(True);self.set_list.clear()
         counts=self.collections.member_counts()
-        for entry in entries:
-            self.set_picker.addItem(entry['name'],entry['id'])
+        index=0
+        for row,entry in enumerate(entries):
             item=QListWidgetItem(f"{entry['name']}　{counts.get(entry['id'],0)} 张");item.setData(Qt.ItemDataRole.UserRole,entry['id']);self.set_list.addItem(item)
-        index=self.set_picker.findData(previous)
-        if index>=0:self.set_picker.setCurrentIndex(index)
-        self.set_list.setCurrentRow(self.set_picker.currentIndex())
-        self.set_picker.blockSignals(False);self.set_list.blockSignals(False);self.refresh_set_items()
+            if entry['id']==previous:index=row
+        if entries:self.set_list.setCurrentRow(index)
+        self.set_list.blockSignals(False);self.refresh_set_items()
+
+    @staticmethod
+    def set_slot_label(index, asset, conflict=None):
+        label=f'{index+1:02d}　'+(Path(asset['path']).name if asset else '空位　成片封面' if index==0 else '空位')
+        if asset:label+='\n'+('锁定　手动保留位置' if asset['locked'] else '已占用　可自动替换')
+        if conflict:label+='\n'+conflict
+        return label
+
+    def update_set_summary(self):
+        available=sum(item['present'] for item in self.native_set_members.values());missing=len(self.native_set_members)-available
+        conflicts=self.native_set_conflicts
+        self.set_summary.setText(f"{available}/{self.set_grid.count()}张　锁定{sum(item['locked'] for item in self.native_set_members.values())}"+(f'　已移出{missing}张' if missing else '')+(f'　{len(conflicts)}张内容重复' if conflicts else ''))
+        self.set_summary.setToolTip('\n'.join(f'第 {slot+1} 张 {note}' for slot,note in sorted(conflicts.items())))
 
     def refresh_set_items(self):
         previous=self.set_grid.currentItem();slot=previous.data(Qt.ItemDataRole.UserRole+1) if previous else 0
@@ -826,28 +905,27 @@ class MainWindow(QMainWindow):
         self.current_set_view=set_id
         items=self.collections.items(set_id) if set_id else []
         by_slot,size=set_slot_projection(items,self.set_count.value(),bool(set_id))
+        self.native_set_members=by_slot
+        self.native_set_conflicts=self.collections.member_conflicts(set_id) if set_id else {}
         for index in range(size):
             asset=by_slot.get(index)
-            label=f'{index+1:02d}　'+(Path(asset['path']).name if asset else '空位　成片封面' if index==0 else '空位')
-            if asset:label+='\n'+('锁定　手动保留位置' if asset['locked'] else '已占用　可自动替换')
-            item=QListWidgetItem(label)
+            conflict=self.native_set_conflicts.get(index)
+            item=QListWidgetItem(self.set_slot_label(index,asset,conflict))
+            if conflict:item.setToolTip(conflict)
             item.setData(Qt.ItemDataRole.UserRole,asset['id'] if asset else None);item.setData(Qt.ItemDataRole.UserRole+1,index);self.set_grid.addItem(item)
         self.set_grid.blockSignals(False)
         if size:self.set_grid.setCurrentRow(min(slot or 0,size-1))
-        self.set_summary.setText(f'{len(items)}/{size} 张　锁定 {sum(a["locked"] for a in items)}　空位 {size-len(items)}')
         self.refresh_set_candidates();self.update_set_slot_info();self.load_visible_thumbnails();self.sync_file_results()
-        self.native_set_members=by_slot
-        entry=self.collections.name_entry(self.selected_set()) if self.selected_set() else None
+        entry=self.collections.name_entry(set_id) if set_id else None
         self.native_set_title.setText(entry['name'] if entry else '暂无图集')
-        available=sum(item['present'] for item in self.native_set_members.values());missing=len(self.native_set_members)-available
-        self.set_summary.setText(f"{available}/{self.set_grid.count()}张　锁定{sum(item['locked'] for item in self.native_set_members.values())}"+(f'　已移出{missing}张' if missing else ''))
+        self.update_set_summary()
         busy=self.set_is_busy(self.selected_set());enabled=bool(self.selected_set()) and not busy
         self.fill_set_action.setEnabled(enabled);self.redo_set_action.setEnabled(enabled)
         self.set_grid.viewport().update()
 
     def new_set(self):
         if self.album:
-            set_id = self.collections.create(self.album); self.refresh_sets(); self.set_picker.setCurrentIndex(self.set_picker.findData(set_id))
+            set_id = self.collections.create(self.album); self.refresh_sets(set_id)
 
     def drop_set(self):
         if self.set_is_busy(self.selected_set()):return
@@ -860,10 +938,23 @@ class MainWindow(QMainWindow):
     def add_to_set(self):
         ids=[item.data(Qt.ItemDataRole.UserRole) for item in self.gallery.selectedItems()]
         if not ids:return
-        sets=self.collections.list(self.album);labels=[s['name'] for s in sets]+['新建图集']
-        label,ok=QInputDialog.getItem(self,'加入图集','选择目标图集；手选照片自动锁定',labels,max(0,self.set_picker.currentIndex()),False)
-        if not ok:return
-        service=self.collections;album=self.album;set_id=next((s['id'] for s in sets if s['name']==label),None)
+        sets=self.collections.list(self.album)
+        dialog=QDialog(self);dialog.setWindowTitle('加入图集')
+        layout=QVBoxLayout(dialog);layout.addWidget(QLabel('选择目标图集；手选照片自动锁定'))
+        targets=QComboBox(dialog)
+        counts=self.collections.member_counts()
+        for entry in sets:
+            targets.addItem(f"{entry['name']}　{counts.get(entry['id'],0)} 张",entry['id'])
+        targets.addItem('新建图集',None)
+        targets.setCurrentIndex(max(0,targets.findData(self.selected_set())) if self.selected_set() else 0)
+        layout.addWidget(targets)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel,dialog)
+        buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);layout.addWidget(buttons)
+        accepted=dialog.exec()==QDialog.DialogCode.Accepted
+        set_id=targets.currentData()
+        dialog.deleteLater()
+        if not accepted:return
+        service=self.collections;album=self.album
         work=lambda progress,control:service.add_batch(album,set_id,ids,control)
         self.run_task(work,self.generation_finished,kind='加入图集',set_id=set_id)
 
@@ -874,8 +965,13 @@ class MainWindow(QMainWindow):
     def toggle_set_lock(self):
         set_id,slot=self.set_item()
         if not set_id or self.set_is_busy(set_id):return
-        item=next((a for a in self.collections.items(set_id) if a['slot']==slot),None)
-        if item:self.collections.lock(set_id,slot,not item['locked']);self.refresh_set_items()
+        item=self.native_set_members.get(slot)
+        if item:
+            locked=not item['locked']
+            self.collections.lock(set_id,slot,locked)
+            item['locked']=int(locked)
+            self.set_grid.currentItem().setText(self.set_slot_label(slot,item,self.native_set_conflicts.get(slot)))
+            self.update_set_summary()
 
     def remove_set_item(self):
         set_id,slot=self.set_item()
@@ -917,7 +1013,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self,event):
         self.scroll_updates.timer.stop()
         self.learning_refresh_timer.stop()
-        self.task_queue.clear();self.position_timer.stop();self.remember_work_position();self.position_timer.stop();self.flush_work_position()
+        self.clear_queued_tasks();self.position_timer.stop();self.remember_work_position();self.position_timer.stop();self.flush_work_position()
         self.thumbnail_loader.cancel(self.set_candidate_thumb_owner)
         for dialog in self.findChildren(PlanDialog):self.thumbnail_loader.cancel(dialog.thumb_owner)
         for card in self.findChildren(PhotoCard):
@@ -944,6 +1040,17 @@ class MainWindow(QMainWindow):
             except (OSError,AttributeError):pass
 
     def open_settings(self):self.refresh_learning();self.settings_dialog.show();self.settings_dialog.raise_()
+
+    def prune_cache(self):
+        if self.thread is not None:
+            return
+        from .imaging import prune_thumbnail_cache
+        context = self.current_context()
+        def done(result):
+            self.status.setText(f"已清理 {result['removed']} 个旧缓存，释放 {result['bytes']/1048576:.1f} MB" +
+                                ('，已取消剩余清理' if result.get('cancelled') else ''))
+        self.run_task(lambda progress,control:prune_thumbnail_cache(self.runtime,control,progress),
+                      done,kind='清理过期缓存',context=context)
 
     def open_learning_details(self):self.open_settings()
 
@@ -1003,10 +1110,8 @@ class MainWindow(QMainWindow):
         item=self.journal.item(self.journal.currentRow(),0) if self.journal.currentRow()>=0 else None
         row=item.data(Qt.ItemDataRole.UserRole) if item else None
         self.history_restore.setEnabled(bool(row and row['action']=='move' and row['state'] in {'done','intent','failed'}) and not self.album_is_moving())
-
-    def set_list_changed(self,row):
-        item=self.set_list.item(row)
-        if item:self.set_picker.setCurrentIndex(self.set_picker.findData(item.data(Qt.ItemDataRole.UserRole)))
+        self.history_reconcile.setVisible(bool(getattr(self,'history_interrupted',False)))
+        self.history_reconcile.setEnabled(not self.album_is_moving())
 
     def update_workspace_counts(self):
         cached=workspace_summary(self.assets,self.group_data,self.quality_results,self.workspace_counts)
@@ -1059,7 +1164,7 @@ class MainWindow(QMainWindow):
         if group.get('split_parent'):
             group = next(g for g in self.store.groups(self.album) if g['id']==group['split_parent'])
         parent = group['id']
-        running = [self.task_context, *(job[2] for job in self.task_queue)]
+        running = [*self.task_contexts, *(job[2] for job in self.task_queue)]
         if any(self.context_matches(job) and job.get('split_parent')==parent for job in running): return
         context['split_parent'] = parent
         photos = sorted((self.asset_by_id[aid] for aid in group_members(group)), key=lambda asset: asset['path'])
@@ -1083,7 +1188,7 @@ class MainWindow(QMainWindow):
                 self.synchronize_open_viewers()
             self.status.setText(f"已重新分类为 {result['parts']} 个小组")
 
-        if self.run_task(work,finished,kind=SPLIT_TASK,context=context) and self.thread and self.task_context.get('split_parent')!=parent:
+        if self.run_task(work,finished,kind=SPLIT_TASK,context=context) and any(job[2].get('split_parent')==parent for job in self.task_queue):
             self.status.setText('本组重新分类已排队')
 
     def shortcut_action(self,fn):
@@ -1120,6 +1225,18 @@ class MainWindow(QMainWindow):
 
     def flush_work_position(self):
         self.settings_writer.save(self.settings)
+
+    def navigate_initial_view(self,view):
+        if view in {'图库','精简复核'}:
+            self.last_photo_task='ordinary' if view=='图库' else 'similar'
+            with QSignalBlocker(self.workspaces):self.workspaces.setCurrentIndex(0)
+            self.workspace_changed(0)
+        elif view in {'文件整理','图集'}:
+            index=1 if view=='文件整理' else 2
+            with QSignalBlocker(self.workspaces):self.workspaces.setCurrentIndex(index)
+            self.workspace_changed(index)
+        elif view=='学习与资源':
+            self.open_settings()
 
     def restore_work_position(self):
         position=self.settings.get('ui_positions',{}).get(self.store.path.stem+'|'+str(self.album),{})
@@ -1185,16 +1302,19 @@ class MainWindow(QMainWindow):
 
     def start_request(self,request):
         context=request[2]
-        self.status.setText(f"{context['album']}　{context['kind']}　正在开始")
-        self.status.setToolTip(str(context['root']));self.progress.setRange(0,0)
-        self.tasks.prepare(request,parent=self,progress=self.task_progress,
-                           succeeded=self.task_success,failed=self.show_error,
-                           finished=self.task_finished)
+        job=TaskThread(request,self)
+        job.progress.connect(self.task_progress,Qt.ConnectionType.QueuedConnection)
+        job.finished.connect(self.task_finished,Qt.ConnectionType.QueuedConnection)
+        self.tasks.running.append(job)
         self.set_busy(True)
-        self.thread.start()
+        self.show_running_status()
+        job.start()
 
     def update_busy_controls(self,*,all_viewers=False):
-        self.queue_label.setText(f'排队 {len(self.task_queue)} 项' if self.task_queue else '')
+        counts=[]
+        if len(self.tasks.running)>1:counts.append(f'运行 {len(self.tasks.running)} 项')
+        if self.task_queue:counts.append(f'排队 {len(self.task_queue)} 项')
+        self.queue_label.setText('　'.join(counts))
         self.sync_file_results()
         self.update_workspace_counts()
         set_busy=self.set_is_busy(self.selected_set())
@@ -1232,16 +1352,17 @@ class MainWindow(QMainWindow):
         if self.context_matches(self.completion_context,self.read_context):self.refresh()
         message=f"图集调色副本已导出 {result['done']}/{result['total']}：{result['folder']}"
         if result.get('warnings'):message+=f"　{len(result['warnings'])} 张缺少唯一 RAW，使用封面参考匹配"
+        if result.get('conflicts'):message+='　'+'；'.join(result['conflicts'])
         if result.get('error'):message+='　'+result['error']
-        self.status.setText(message)
+        self.status.setText(message);self.status.setToolTip(message)
 
     def clear_queued_tasks(self):
-        self.file_workflow.cancel_queued(self.task_queue)
-        self.tasks.restart_read=False
-        self.task_queue.clear();self.update_busy_controls()
+        self.file_workflow.cancel_queued(self.tasks.clear_waiting())
+        self.update_busy_controls()
 
     def start_next_request(self):
-        if self.thread is None and self.task_queue:self.start_request(self.task_queue.popleft())
+        while (request := self.tasks.take_ready()) is not None:
+            self.start_request(request)
 
     def apply_new_results(self):
         group=(self.current_group() or {}).get('id');candidate=self.review_candidate
@@ -1251,15 +1372,13 @@ class MainWindow(QMainWindow):
         if candidate in self.review_items:self.review_candidate=candidate
 
     def photo_is_locked(self,asset):
-        context=self.task_context
-        if not context or not self.context_matches(context):return False
-        return asset['id'] in context.get('locked_ids',set()) or asset['logical_key'] in context.get('locked_keys',set())
+        return file_operation_locked(self,self.store,self.root,asset)
 
     def album_is_moving(self):
-        return self.context_matches(self.task_context) and self.task_context['kind'] in {'执行文件清单','恢复文件'}
+        return any(self.context_matches(c) and c['kind'] in {'执行文件清单','恢复文件','核对中断记录'} for c in self.task_contexts)
 
     def set_is_busy(self,set_id):
-        return bool(self.context_matches(self.task_context) and self.task_context.get('set_id')==set_id and set_id)
+        return bool(set_id and any(self.context_matches(c) and c.get('set_id')==set_id for c in self.task_contexts))
 
     def plan_ready(self,plan):
         context=self.completion_context or self.current_context()
@@ -1282,7 +1401,7 @@ class MainWindow(QMainWindow):
 
     def operation_pending(self,kind):
         key=self.file_result_key(kind)
-        return any(context and context.get('operation_key')==key for context in [self.task_context,*[request[2] for request in self.task_queue]])
+        return any(context and context.get('operation_key')==key for context in [*self.task_contexts,*(request[2] for request in self.task_queue)])
 
     def sync_file_results(self):
         record=self.file_results.get(self.file_result_key('delete'))
@@ -1409,8 +1528,7 @@ class MainWindow(QMainWindow):
     def generation_finished(self,result):
         context=self.completion_context or self.current_context()
         if self.context_matches(context,self.read_context):
-            self.refresh_sets()
-            if result.get('set_id'):self.set_picker.setCurrentIndex(self.set_picker.findData(result['set_id']))
+            self.refresh_sets(result.get('set_id'))
         self.status.setText(f"{context['album']}　图集 {result.get('count',0)}/{result.get('requested',0)} 张。"+result.get('message','完成'))
 
     def generate_new_set(self):

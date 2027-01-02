@@ -1,19 +1,22 @@
-cloudpickle==3.1.2
-ExifRead==3.5.1
-ImageHash==4.3.2
-joblib==1.6.0
-narwhals==2.27.1
-numpy==2.4.6
-opencv-python-headless==4.13.0.92
-pillow==12.3.0
-PySide6==6.12.0
-PySide6_Addons==6.12.0
-PySide6_Essentials==6.12.0
-PySide6_Pdf==6.12.0.140
-PySide6_WebEngine==6.12.0.140
-PyWavelets==1.9.0
-rawpy==0.27.1
-scikit-learn==1.9.1
-scipy==1.17.1
-shiboken6==6.12.0
-threadpoolctl==3.7.0
+# Windows x64 / CPython 3.11. Digests are for the selected upstream wheels.
+--only-binary=:all:
+--require-hashes
+cloudpickle==3.1.2 --hash=sha256:9acb47f6afd73f60dc1df93bb801b472f05ff42fa6c84167d25cb206be1fbf4a
+ExifRead==3.5.1 --hash=sha256:e5426ce2857423ad401e575ea9d159dc97449dc041fb6e61b35109caea72c311
+ImageHash==4.3.2 --hash=sha256:02b0f965f8c77cd813f61d7d39031ea27d4780e7ebcad56c6cd6a709acc06e5f
+joblib==1.6.0 --hash=sha256:3dbbf9f6e4b592a2357b854608e980fe6390d131d7a82f011a377ef2ebef7aba
+narwhals==2.27.1 --hash=sha256:d057df13f5852b8e157596e82eb5e955fad267425df5e420e0ee9863da483b31
+numpy==2.4.6 --hash=sha256:1e254a00cdf42b1e4d5b3d68d33af63268d41340d8885df2ab6470f2e1500147
+opencv-python-headless==4.13.0.92 --hash=sha256:77a82fe35ddcec0f62c15f2ba8a12ecc2ed4207c17b0902c7a3151ae29f37fb6
+pillow==12.3.0 --hash=sha256:8e95e1385e4998ae9694eeaa4730ba5457ff61185b3a55e2e7bea0880aef452a
+PySide6==6.12.0 --hash=sha256:31a8d2893f2f28ab483b1534dde0438f27af6e234593de30425cb4729052d8f8
+PySide6_Addons==6.12.0 --hash=sha256:98d8d62010da6605344cee83e5c96fb846170a1f2d924523f10f5d92078b02b0
+PySide6_Essentials==6.12.0 --hash=sha256:c9a95102aa23c1f86516a30d5a9be37552d324eee7e567eb7508973f1218cb42
+PySide6_Pdf==6.12.0.140 --hash=sha256:4971ba1a0ca15e7c29cfd808e9600aeb46b2305dad01456eb09fa3197166268e
+PySide6_WebEngine==6.12.0.140 --hash=sha256:f9b61b1d457a591ee590a6b80515f25a3e61e2576a2a0a70566380f9d9de4ab0
+PyWavelets==1.9.0 --hash=sha256:ed10959a17df294ef55948dcc76367d59ec7b6aad67e38dd4e313d2fe3ad47b2
+rawpy==0.27.1 --hash=sha256:414305222d24fec2e15cb9a152294ad90d2e9cb6c6af768910d2adac63b29449
+scikit-learn==1.9.1 --hash=sha256:220fa18152852a5ce29c49e1eaba9d44ec44631cd2e5cf65f5a40eafa5ab3412
+scipy==1.17.1 --hash=sha256:d30e57c72013c2a4fe441c2fcb8e77b14e152ad48b5464858e07e2ad9fbfceff
+shiboken6==6.12.0 --hash=sha256:a1906cb8116869178c64b6bab52623bbc8b4ceed7b30bfc3c9aa0f6e67f6438e
+threadpoolctl==3.7.0 --hash=sha256:cd8b60b5641b45c67bbf73c64c843235fc2d8a480c87389f52f5dbee893b86be

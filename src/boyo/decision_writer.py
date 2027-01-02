@@ -10,7 +10,7 @@ class DecisionWriter:
         self.pending = Counter()
         self.ids = defaultdict(Counter)
 
-    def submit(self, target, prepare, source, done, *, ids=(), persist=True):
+    def submit(self, target, prepare, source, done, *, ids=(), persist=True, expected=None):
         store, album = target['store'], target['album']
         key = (store.path, album)
         ids = tuple(ids)
@@ -22,7 +22,11 @@ class DecisionWriter:
             try:
                 decisions, context = prepare()
                 if decisions and persist:
-                    store.decide_many(decisions, context, source=source)
+                    kwargs={}
+                    if expected is not None:
+                        from .store import decision_content
+                        kwargs={'expected':expected,'content':decision_content(target['root'],decisions,expected,store)}
+                    store.decide_many(decisions, context, source=source, **kwargs)
             except Exception as exc:
                 error = str(exc)
             try:

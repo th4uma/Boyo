@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from boyo.config import default_workspace
+from boyo.config import DEFAULTS
 from boyo.decision_writer import DecisionWriter
 from boyo.file_workflow import FileWorkflow
 from boyo.library_loader import LibraryLoader
@@ -12,18 +12,15 @@ from boyo.task_scheduler import TaskScheduler
 
 
 class ApplicationServiceTests(unittest.TestCase):
-    def test_workspace_defaults_only_use_documented_layout(self):
-        for checkout, expected in [('/a/b/c/tools/Boyo/repo','/a/b/c'),
-                                   ('/a/b/c/some/project/checkout','/a/b/c/some/project/checkout')]:
-            with patch('boyo.config.application_dir',return_value=Path(checkout)):
-                self.assertEqual(default_workspace(),Path(expected))
+    def test_new_workspace_has_no_inferred_path(self):
+        self.assertIsNone(DEFAULTS["workspace"])
 
     def test_queue_deduplicates_reads_but_not_file_jobs(self):
         scheduler=TaskScheduler()
-        scheduler.thread=object()
         store=SimpleNamespace(path=Path('test.sqlite3'))
         def request(kind,album='A'):
-            return (None,None,dict(store=store,album=album,kind=kind,set_id=None))
+            return (None,None,dict(store=store,root=Path('library'),album=album,kind=kind,set_id=None))
+        scheduler.running.append(SimpleNamespace(context=request('占位')[2]))
         self.assertEqual(scheduler.submit(request('重新分析')),'queued')
         self.assertEqual(scheduler.submit(request('重新分析')),'queued')
         self.assertEqual(len(scheduler.queue),1)
@@ -31,6 +28,24 @@ class ApplicationServiceTests(unittest.TestCase):
             self.assertEqual(scheduler.submit(request('执行文件清单')),'queued')
         self.assertEqual(scheduler.submit(request('执行文件清单')),'full')
         self.assertEqual(len(scheduler.queue),4)
+
+    def test_overlapping_roots_same_database_and_global_maintenance_never_overlap(self):
+        def context(path,name,kind='扫描并分析'):
+            return dict(store=SimpleNamespace(path=Path(name)),root=Path(path),album='A',kind=kind)
+        a=context('photos','a.sqlite')
+        self.assertTrue(TaskScheduler.conflicts(a,context('other','a.sqlite')))
+        self.assertTrue(TaskScheduler.conflicts(a,context('photos/sub','b.sqlite')))
+        self.assertTrue(TaskScheduler.conflicts(a,context('other','b.sqlite','清理过期缓存')))
+        self.assertFalse(TaskScheduler.conflicts(a,context('photos2','b.sqlite')))
+        # Independent queued tasks can bypass a busy library, but not a global barrier.
+        scheduler=TaskScheduler();scheduler.running=[SimpleNamespace(context=a)]
+        request=lambda c:(None,None,c)
+        same=request(a);other=request(context('other','b.sqlite'))
+        barrier=request(context('cache','c.sqlite','清理过期缓存'))
+        scheduler.queue.extend([same,other,barrier])
+        self.assertIs(scheduler.take_ready(),other)
+        scheduler.queue.append(other)
+        self.assertIsNone(scheduler.take_ready())
 
     def test_snapshot_loader_rejects_stale_generations(self):
         loader=LibraryLoader()

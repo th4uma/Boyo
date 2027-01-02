@@ -39,7 +39,8 @@ def adoption_decisions(store,root,album,group):
     fresh={a['id']:a for a in store.assets(album)}
     secondary=group.get('screening_mode')==SECONDARY
     stamps=store.review_stamps(album) if secondary else {}
-    refs={aid for aid in group_references(group) if aid in fresh and fresh[aid]['present'] and fresh[aid]['decision']!='delete'}
+    refs={aid for aid in group_references(group) if aid in fresh and fresh[aid]['present'] and fresh[aid]['decision']!='delete'
+          and evidence_is_current(group, fresh[aid], root)}
     if secondary:
         refs={aid for aid in refs if group.get('review_stamps',{}).get(str(aid),[])[:2]==stamps.get(str(aid),[])[:2]
               and evidence_is_current(group,fresh[aid],root)}
@@ -48,7 +49,7 @@ def adoption_decisions(store,root,album,group):
         aid=member['id'];asset=fresh.get(aid);ref=member.get('reference',group['keep'])
         direct=ref in group.get('matches',{}).get(str(aid),[]) if 'matches' in group else True
         eligible=(suggestion_is_current(group,asset,stamps.get(str(aid))) if secondary and asset else bool(asset and asset['decision']=='pending'))
-        if secondary and eligible:eligible=evidence_is_current(group,asset,root)
+        if eligible:eligible=evidence_is_current(group,asset,root)
         if asset and asset['present'] and asset['role']=='ordinary_jpeg' and not asset['protected'] and eligible and aid not in refs and ref in refs and direct:
             decisions[aid]='delete'
             if fresh[ref]['decision']=='pending' and not fresh[ref]['protected']:decisions[ref]='keep'

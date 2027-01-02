@@ -4,10 +4,12 @@ import os
 import subprocess
 from pathlib import Path
 
+from .tasks import TaskCancelled
+
 
 def render_raw(source,destination,job,control=None):
     if os.name!='nt':raise ValueError('XMP 渲染目前需要 Windows 上安装的 Photoshop / Camera Raw')
-    if control and not control.checkpoint():raise ValueError('调色已取消')
+    if control and not control.checkpoint():raise TaskCancelled('调色已取消')
     source,destination,job=Path(source).resolve(),Path(destination).resolve(),Path(job).resolve()
     if not source.is_relative_to(job) or not destination.is_relative_to(job):raise ValueError('渲染仅允许使用本次临时副本')
     if destination.exists():raise ValueError('渲染目标已存在，拒绝覆盖')
@@ -42,4 +44,4 @@ return "BOYO_RENDER_OK";
     message=result.stdout.decode('utf-8',errors='replace')
     if result.returncode or not destination.is_file() or 'BOYO_RENDER_OK' not in message:
         raise ValueError('Photoshop / Camera Raw 渲染失败：'+message[-1200:])
-    if control and not control.checkpoint():raise ValueError('调色已取消，当前临时渲染已完成')
+    if control and not control.checkpoint():raise TaskCancelled('调色已取消，当前临时渲染已完成')

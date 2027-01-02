@@ -21,22 +21,22 @@ def direct_suggestions(assets, neighbors, scores, retain=None):
     order = sorted((k for k in by_id if by_id[k].get('decision') != 'delete'),
                    key=lambda k: (not by_id[k]["protected"], by_id[k].get('decision') != 'keep', -scores.get(k, 0), by_id[k]["path"]))
     order += [k for k in by_id if by_id[k].get('decision') == 'delete']
-    keep, groups = [], {}
+    keep, groups = {}, {}
     for asset_id in order:
         asset = by_id[asset_id]
         if asset["protected"] or asset.get('decision')=='keep':
-            keep.append(asset_id)
+            keep[asset_id] = len(keep)
             continue
-        refs = [k for k in keep if k in neighbors.get(asset_id, {})
+        refs = [k for k in neighbors.get(asset_id, {}) if k in keep
                 and (retain is None or not retain(asset_id,k,neighbors[asset_id][k]))]
         if refs:
-            ref = min(refs, key=lambda k: neighbors[asset_id][k][0])
+            ref = min(refs, key=lambda k: (neighbors[asset_id][k][0], keep[k]))
             edge=neighbors[asset_id][ref]
             member={"id": asset_id, "phash_distance": edge[0], "dhash_distance": edge[1]}
             if len(edge)>2: member['evidence']=edge[2]
             groups.setdefault(ref, []).append(member)
         else:
-            if asset.get('decision') != 'delete': keep.append(asset_id)
+            if asset.get('decision') != 'delete': keep[asset_id] = len(keep)
     return [{"keep": ref, "candidates": members} for ref, members in groups.items()]
 
 
@@ -96,10 +96,27 @@ def analyze(store, runtime, root, album, settings, progress, control):
         progress(index+1, total, f"正在核对缓存 {index+1}/{total}")
     if writes: flush()
 
+    quality_rows = {}
+    if jobs:
+        from .quality import QUALITY_VERSION
+        quality_rows = {r['path']: json.loads(r['data']) for r in store.rows("""
+            SELECT q.* FROM quality_cache q JOIN assets a ON a.path=q.path
+            WHERE a.album=? AND q.size=a.size AND q.mtime_ns=a.mtime_ns AND q.version=?""",
+            (album,QUALITY_VERSION))}
     def compute(job):
         asset, path, thumb = job
         try:
-            data = extract(path, thumb)
+            old_quality = quality_rows.get(asset['path'])
+            focus = ({k:v for k,v in old_quality.items() if k not in {'brightness','clipping'}}
+                     if old_quality and old_quality.get('quality_version')==QUALITY_VERSION
+                     and {'acutance','textured_tiles','focus_scale','detail_acutance','detail_tiles'}<=old_quality.keys() else None)
+            digest = digests.get(asset['path'])
+            verified_digest = (digest['sha256'] if digest and (digest['size'],digest['mtime_ns'])==
+                               (asset['size'],asset['mtime_ns']) else None)
+            kwargs = {}
+            if focus is not None: kwargs['focus'] = focus
+            if verified_digest: kwargs['digest'] = verified_digest
+            data = extract(path, thumb, **kwargs)
             stat = path.stat()
             if (stat.st_size, stat.st_mtime_ns) != (asset["size"], asset["mtime_ns"]):
                 raise ValueError("照片在分析期间发生变化，请重新扫描")
@@ -158,12 +175,16 @@ def analyze(store, runtime, root, album, settings, progress, control):
             progress(total, total, "照片与设置未变化，复用相似分组")
             return {**json.loads(prior["summary"]), "quality_candidates":quality['candidates'], "quality":quality,
                     "cached": cached, "reused_groups": True}
-    # Collapse selected copies by logical photo; edited/extra outputs are not delete candidates.
-    representatives = {}
-    for a in sorted(assets, key=lambda a: a["role"] != "ordinary_jpeg"):
-        if a["id"] in features and a["role"] in {"ordinary_jpeg", "selected_jpeg"}:
-            representatives.setdefault(a["logical_key"], a)
-    candidates = list(representatives.values())
+    # Two ordinary files sharing a stem can be different photographs. Only
+    # collapse a selected copy with identical bytes and the same logical key.
+    candidates=[];represented=set()
+    for a in sorted(assets,key=lambda a:a['role']!='ordinary_jpeg'):
+        if a['id'] not in features or a['role'] not in {'ordinary_jpeg','selected_jpeg'}:continue
+        digest=features[a['id']].get('sha256')
+        identity=(a['logical_key'],digest)
+        if a['role']=='selected_jpeg' and digest and identity in represented:continue
+        candidates.append(a)
+        if digest:represented.add(identity)
     if secondary:
         # A calculation-only overlay. No decision, review or feedback is written.
         candidates = [{**a,'decision':'pending'} for a in candidates]
@@ -176,7 +197,7 @@ def analyze(store, runtime, root, album, settings, progress, control):
         from .embeddings import ensure_embeddings
         embeddings=ensure_embeddings(store,runtime,candidates,features,control,progress)
         if not control.checkpoint(): return cancelled()
-    scores = {a['id']: .8*personal_score(runtime,features[a['id']],model,embeddings.get(a['id']))
+    scores = {a['id']: .8*personal_score(features[a['id']],model,embeddings.get(a['id']))
               + .2*min(1.,features[a['id']]['metrics'].get('acutance',0)/1.5) for a in candidates}
     from .preferences import retain_both
     groups = direct_suggestions(candidates, neighbors, scores,
@@ -209,6 +230,8 @@ def analyze(store, runtime, root, album, settings, progress, control):
         db.execute("DELETE FROM groups WHERE album=?", (album,))
         for g in groups:
             db.execute("INSERT INTO groups VALUES (?,?,?)", (g["id"], album, json.dumps(g)))
-        if not failures:
-            db.execute("INSERT OR REPLACE INTO analysis_runs VALUES (?,?,?)", (album, run_signature, json.dumps(summary)))
+        # This summary and the group rows are one generation. A partial run
+        # is visible but its signature can never authorize cache reuse.
+        db.execute("INSERT OR REPLACE INTO analysis_runs VALUES (?,?,?)",
+                   (album, run_signature if not failures else '', json.dumps(summary)))
     return summary

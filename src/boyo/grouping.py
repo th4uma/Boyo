@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-GROUPING_VERSION = 'related-review-direct-suggestions-v4'
+GROUPING_VERSION = 'related-review-direct-suggestions-v6'
 REVIEW_LIMIT = 10
 REVIEW_MIN = 2
 
@@ -135,7 +135,8 @@ def restrict_review(group, members):
     return {**group, 'members': members, 'keep': group['keep'] if group['keep'] in refs else (refs or members)[0],
             'keeps': refs, 'candidates': candidates, **({'matches': matches} if 'matches' in group else {}),
             'contexts': {str(aid): member_context(group, aid) for aid in members},
-            'review_stamps': {key: stamp for key, stamp in group.get('review_stamps', {}).items() if int(key) in kept}}
+            'review_stamps': {key: stamp for key, stamp in group.get('review_stamps', {}).items() if int(key) in kept},
+            'evidence_stamps': {key: stamp for key, stamp in group.get('evidence_stamps', {}).items() if int(key) in kept}}
 
 
 def display_review_groups(group, present):
@@ -253,5 +254,7 @@ def merge_review_groups(assets,neighbors,groups,scores,album,review_neighbors=No
             (GROUPING_VERSION+'|'+album+'|'+','.join(map(str,sorted(ordered)))).encode()).hexdigest()[:20]
         merged.append({**stars[0],'id':identity,'keep':primary,'keeps':refs,'members':ordered,
                        'candidates':candidates,'contexts':contexts,'merged_groups':len(stars),
-                       'matches':{str(aid):sorted(other for other in neighbors.get(aid,{}) if other in included) for aid in ordered}})
+                       'matches':{str(aid):sorted(other for other in neighbors.get(aid,{}) if other in included) for aid in ordered},
+                       'evidence_stamps': {str(aid):[by_id[aid]['size'],by_id[aid]['mtime_ns']]
+                                           for aid in ordered if {'size','mtime_ns'}<=by_id[aid].keys()}})
     return merged

@@ -11,6 +11,8 @@ from pathlib import Path
 
 from .fs import EXCLUDED, IMAGE_EXTS, RAW_EXTS, checked, sha256, is_link
 
+from .tasks import TaskCancelled
+
 
 def metadata(path):
     result = {"reader_version": 2}
@@ -72,6 +74,7 @@ class Scanner:
             raise ValueError("不能扫描目录链接")
         self.store.execute("INSERT INTO albums(path,complete) VALUES (?,0) ON CONFLICT(path) DO UPDATE SET complete=0", (album,))
         entries, errors = [], []
+        interrupted = False
         previous = {a["path"]: a for a in self.store.assets(album)}
         directories = [album_path]
         while directories:
@@ -83,7 +86,7 @@ class Scanner:
                 errors.append(str(exc)); continue
             for item in found:
                 if (cancel and cancel.is_set()) or (control and not control.checkpoint()):
-                    errors.append("扫描已取消")
+                    interrupted = True
                     break
                 p = Path(item.path)
                 try:
@@ -108,29 +111,42 @@ class Scanner:
                         progress(0, 1, f"正在只读扫描，已登记 {len(entries)} 个文件")
                 except OSError as exc:
                     errors.append(str(exc))
-            if (cancel and cancel.is_set()) or (control and control.cancel.is_set()):
+            if interrupted or (cancel and cancel.is_set()) or (control and control.cancel.is_set()):
+                # The final entry can trigger cancellation before a pending directory.
+                interrupted = True
                 break
-        if errors:
+        if interrupted or errors:
+            only_cancel = interrupted and not errors
+            if interrupted: errors.append("扫描已取消")
             self.store.execute("UPDATE albums SET errors=?,complete=0 WHERE path=?", (json.dumps(errors, ensure_ascii=False), album))
-            return {"album": album, "complete": False, "errors": errors, "count": len(entries)}
+            return {"album": album, "complete": False, "errors": errors, "cancelled": only_cancel, "count": len(entries)}
         # Only size-matched candidates need hashing to bind renamed, byte-identical selected copies.
         digests = self.store.digest_snapshot(album)
         digest_writes = []
+        replaced_content=set();verified_paths=set()
         digest_control = control or (SimpleNamespace(checkpoint=lambda: not cancel.is_set()) if cancel else None)
-        def selected_digest(entry):
-            if digest_control and not digest_control.checkpoint(): raise ValueError("扫描已取消")
+        def selected_digest(entry, *, verify=False):
+            if digest_control and not digest_control.checkpoint(): raise TaskCancelled("扫描已取消")
             path = checked(self.root, entry["path"], True)
             before = path.stat()
             if (before.st_size, before.st_mtime_ns) != (entry["size"], entry["mtime_ns"]):
                 raise ValueError("照片在扫描期间发生变化，请重新扫描")
             cached = digests.get(entry["path"])
-            if cached and (cached["size"], cached["mtime_ns"]) == (entry["size"], entry["mtime_ns"]):
-                return cached["sha256"]
+            same_version=cached and (cached["size"],cached["mtime_ns"])==(entry["size"],entry["mtime_ns"])
+            if same_version and (not verify or entry['path'] in verified_paths):return cached["sha256"]
             digest = sha256(path, digest_control)
+            verified_paths.add(entry['path'])
             after = path.stat()
             if (after.st_size, after.st_mtime_ns) != (entry["size"], entry["mtime_ns"]):
                 raise ValueError("照片在扫描期间发生变化，请重新扫描")
+            if same_version and cached["sha256"]!=digest:
+                # A copied file can retain both size and mtime. Only occupied
+                # set members are force-verified here, not the entire library.
+                replaced_content.add(entry["path"])
+                entry["metadata"]=metadata(path)
+                entry["metadata"]["content_revision"]=digest
             digest_writes.append((entry["path"], entry["size"], entry["mtime_ns"], digest))
+            digests[entry["path"]] = dict(size=entry["size"],mtime_ns=entry["mtime_ns"],sha256=digest)
             return digest
         selected_sizes = {e["size"] for e in entries if e["role"] == "selected_jpeg"}
         by_digest = {}
@@ -143,11 +159,21 @@ class Scanner:
                 if e["role"] == "selected_jpeg":
                     digest = selected_digest(e)
                     e["logical_key"] = by_digest.get(digest, e["logical_key"])
+            # Only existing collection members need a fresh content digest;
+            # other candidates are still hashed lazily on addition/analysis.
+            member_paths={r['path'] for r in self.store.rows(
+                'SELECT a.path FROM set_items i JOIN assets a ON a.id=i.asset_id WHERE a.album=?',(album,))}
+            for e in entries:
+                if e['path'] in member_paths:
+                    selected_digest(e,verify=True)
+        except TaskCancelled as exc:
+            interrupted = True
+            errors.append(str(exc))
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
         if errors:
             self.store.execute("UPDATE albums SET errors=?,complete=0 WHERE path=?", (json.dumps(errors, ensure_ascii=False), album))
-            return {"album": album, "complete": False, "errors": errors, "count": len(entries)}
+            return {"album": album, "complete": False, "errors": errors, "cancelled": interrupted, "count": len(entries)}
         selected_keys = {e["stem"]: e["logical_key"] for e in entries if e["role"] == "selected_jpeg"}
         for e in entries:
             if "精选" in Path(e["path"]).parts and e["stem"] in selected_keys:
@@ -175,5 +201,8 @@ class Scanner:
                            ELSE assets.decision END""",
                            tuple(e[k] for k in ("album", "path", "stem", "role", "logical_key", "size", "mtime_ns")) + (lock, json.dumps(e["metadata"], ensure_ascii=False)))
             db.execute("UPDATE assets SET decision='keep' WHERE album=? AND protected=1", (album,))
+            if replaced_content:
+                self.store.invalidate_replaced_content(db,album,replaced_content)
+            self.store.sync_set_hashes(db)
             db.execute("UPDATE albums SET complete=1,scanned=?,errors='[]' WHERE path=?", (time.time(), album))
         return {"album": album, "complete": True, "errors": [], "count": len(entries), "protected": sum(e["logical_key"] in protected for e in entries)}

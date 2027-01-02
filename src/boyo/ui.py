@@ -40,7 +40,7 @@ def build_ui(self):
     self.strength.setToolTip('保守：非常接近的构图；标准：允许轻微取景变化；较强：合并重合较多的同场景构图。这里只生成复核建议。')
     self.strength.currentTextChanged.connect(lambda value:self.save_setting('strength',value))
     self.pause_button=QPushButton('暂停');self.pause_button.clicked.connect(self.pause);self.pause_button.hide()
-    self.cancel_button=QPushButton('取消任务');self.cancel_button.clicked.connect(self.cancel);self.cancel_button.hide()
+    self.cancel_button=QPushButton('取消全部任务');self.cancel_button.clicked.connect(self.cancel);self.cancel_button.hide()
     self.progress=QProgressBar();self.progress.setRange(0,100);self.progress.setValue(0);self.progress.hide()
     self.status=QLabel();self.summary=QLabel('',self);self.summary.hide()
     self.settings_notice=QPushButton('设置未保存，重试');self.settings_notice.setObjectName('quiet');self.settings_notice.hide()
@@ -72,13 +72,14 @@ def build_ui(self):
     self.delete_entry.setToolTip('JPG移入可恢复的待删备份；唯一配对的RAW和XMP移入deleteraw，保留冲突校验与恢复记录。')
     self.file_panels={}
     build_set_controls(self);build_settings(self)
-    self.workspaces=QTabBar();self.workspaces.setDrawBase(False);self.workspaces.setExpanding(False);self.workspaces.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    self.workspaces=QTabBar();self.workspaces.setDrawBase(False);self.workspaces.setExpanding(False);self.workspaces.setFocusPolicy(Qt.FocusPolicy.StrongFocus);self.workspaces.setAccessibleName('工作区')
     for name in ('照片精简','文件工具','自动图集'):self.workspaces.addTab(name)
     self.side_stack=QStackedWidget();self.photo_navigation=QListWidget();self.file_navigation=QListWidget();self.set_list=QListWidget()
     for key,title in (('ordinary','普通照片'),('similar','相似复核'),('quality','废片筛查'),('pending','待删复核'),('protected','精选与成片')):
         item=QListWidgetItem(title);item.setSizeHint(QSize(132,48));item.setData(Qt.ItemDataRole.UserRole,key);self.photo_navigation.addItem(item)
+    self.photo_navigation.setAccessibleName('照片精简功能');self.file_navigation.setAccessibleName('文件工具');self.set_list.setAccessibleName('图集')
     self.photo_navigation.currentRowChanged.connect(self.photo_task_changed);self.file_navigation.addItems(['补齐精选RAW','孤立RAW','操作记录与恢复'])
-    self.file_navigation.currentRowChanged.connect(self.file_task_changed);self.set_list.currentRowChanged.connect(self.set_list_changed)
+    self.file_navigation.currentRowChanged.connect(self.file_task_changed);self.set_list.currentRowChanged.connect(self.refresh_set_items)
     for navigation in (self.photo_navigation,self.file_navigation,self.set_list):
         navigation.setWordWrap(False);navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         navigation.viewport().setAutoFillBackground(False);self.side_stack.addWidget(navigation)
@@ -107,7 +108,6 @@ def build_files(self):
 
 
 def build_set_controls(self):
-    self.set_picker=QComboBox(self);self.set_picker.hide();self.set_picker.currentIndexChanged.connect(self.refresh_set_items)
     self.set_count=QSpinBox();self.set_count.setRange(1,30);self.set_count.setValue(self.settings['set_size']);self.set_count.setMinimumWidth(65)
     self.second_cover=QCheckBox('第2张可用成片');self.second_cover.setChecked(self.settings['second_cover'])
     self.generate_button=QPushButton('自动生成图集');self.generate_button.setObjectName('primary');self.generate_button.clicked.connect(self.generate_new_set)
@@ -132,6 +132,7 @@ def build_settings(self):
     self.delay.valueChanged.connect(lambda v:self.save_setting('delay_ms',v));bar.addWidget(self.delay);bar.addStretch();inner.addLayout(bar);layout.addWidget(self.learning_page,1)
     self.learning_refresh_timer=QTimer(self);self.learning_refresh_timer.setSingleShot(True);self.learning_refresh_timer.setInterval(250);self.learning_refresh_timer.timeout.connect(self.refresh_learning)
     self.workspace_button.setToolTip('选择照片所在的工作区')
+    prune=QPushButton('清理过期缓存');prune.setToolTip('仅清理各图库均不再引用的生成缩略图与构图缓存，不删除原照片。');prune.clicked.connect(self.prune_cache);layout.addWidget(prune)
     buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Close);buttons.rejected.connect(self.settings_dialog.hide);layout.addWidget(buttons)
 
 
@@ -154,7 +155,7 @@ def assemble_workspaces(self):
     self.side_caption=label('照片精简','subtle');self.side_caption.setContentsMargins(14,0,12,0);side.addWidget(self.side_caption)
     self.side_stack.setMinimumWidth(0);self.side_stack.setMaximumWidth(16777215);side.addWidget(self.side_stack,1)
     for nav in (self.photo_navigation,self.file_navigation,self.set_list):
-        nav.setObjectName('sideNavigation');nav.setSpacing(0);nav.setFocusPolicy(Qt.FocusPolicy.NoFocus);nav.setWordWrap(False)
+        nav.setObjectName('sideNavigation');nav.setSpacing(0);nav.setFocusPolicy(Qt.FocusPolicy.StrongFocus);nav.setWordWrap(False)
     self.new_set_native=QPushButton('＋ 手动新建');self.new_set_native.setObjectName('quiet');self.new_set_native.clicked.connect(self.new_set);self.new_set_native.hide();side.addWidget(self.new_set_native)
     middle.addWidget(self.native_sidebar)
     content=QWidget();self.native_content=content;self.content_layout=QVBoxLayout(content);self.content_layout.setContentsMargins(26,23,26,14);self.content_layout.setSpacing(12)
@@ -256,5 +257,6 @@ def build_native_history(self):
     header=self.journal.horizontalHeader();header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
     for col,width in ((0,65),(1,95),(2,70)):header.setSectionResizeMode(col,QHeaderView.ResizeMode.Fixed);self.journal.setColumnWidth(col,width)
     bar=QHBoxLayout();bar.addStretch()
+    self.history_reconcile=QPushButton('核对中断记录');self.history_reconcile.clicked.connect(self.reconcile_interrupted);self.history_reconcile.hide();bar.addWidget(self.history_reconcile)
     self.history_restore=QPushButton('恢复所选文件');self.history_restore.clicked.connect(self.restore_item);bar.addWidget(self.history_restore);layout.addLayout(bar)
     self.journal.currentCellChanged.connect(lambda *args:self.update_history_controls())

@@ -46,6 +46,7 @@ QComboBox QAbstractItemView {background:#222623;selection-background-color:#263D
 QTabWidget::pane {border:0;}
 QTabBar::tab {background:transparent;color:#A9B0AA;padding:14px 16px;border:0;border-bottom:2px solid transparent;outline:0;}
 QTabBar::tab:selected {color:#E4E7E4;border-bottom-color:#7DA58E;}
+QTabBar::tab:selected:focus {background:#263D33;border-bottom-color:#A5C9AF;}
 QTabBar::tab:hover {color:#E4E7E4;}
 QTabBar#mainNavigation::tab {min-height:34px;}
 QListWidget {background:transparent;border:0;outline:0;}

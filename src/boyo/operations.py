@@ -12,6 +12,8 @@ from pathlib import Path
 from .fs import IMAGE_EXTS, RAW_EXTS, checked, rename_no_replace, sha256
 from .scanner import Scanner
 
+from .tasks import TaskCancelled
+
 
 class Operations:
     """The only application service allowed to move/copy user photos.
@@ -33,6 +35,7 @@ class Operations:
         started = time.perf_counter()
         result = Scanner(self.store, self.root).scan(self.root / album, self.progress, control=self.control)
         if not result["complete"]:
+            if result.get("cancelled"):raise TaskCancelled("扫描已取消")
             raise ValueError("扫描未完整完成，文件操作已停止：" + "; ".join(result["errors"][:3]))
         self.digest_rows = self.store.digest_snapshot(album)
         self.digest_writes = []
@@ -51,13 +54,17 @@ class Operations:
             if Path(asset['path']).suffix.lower()=='.xmp':self.sidecars_by_name[(Path(asset['path']).parent,asset['stem'])].append(asset)
         return assets
 
-    def _snapshot(self, asset, dst, action, reason):
+    def _snapshot(self, asset, dst, action, reason, *, expected_digest=None):
         p = checked(self.root, asset["path"], True)
         stat = p.stat()
         if (stat.st_size, stat.st_mtime_ns) != (asset["size"], asset["mtime_ns"]):
             raise ValueError("文件已变化，请重新生成清单")
         cached = self.digest_rows.get(asset['path'])
-        if cached and (cached['size'], cached['mtime_ns']) == (stat.st_size, stat.st_mtime_ns):
+        if expected_digest:
+            # This is the fingerprint at the user's delete decision, not a
+            # mutable cache entry. Execution will verify actual bytes.
+            digest=expected_digest
+        elif cached and (cached['size'], cached['mtime_ns']) == (stat.st_size, stat.st_mtime_ns):
             digest = cached['sha256']; self.timings['digest_cache_hits'] += 1
         else:
             started = time.perf_counter(); digest = sha256(p, self.control)
@@ -150,6 +157,12 @@ class Operations:
         scope = None if asset_ids is None else set(asset_ids)
         raws, occupied, actions, warnings = self._unique_raws(assets), set(), [], []
         included = set()
+        marked={r['asset_id']:r for r in self.store.rows('''SELECT d.* FROM decision_digests d
+            JOIN assets a ON a.id=d.asset_id WHERE a.album=? AND d.size=a.size AND d.mtime_ns=a.mtime_ns''',(album,))}
+        jpeg_members = defaultdict(list)
+        for photo in assets:
+            if photo['role'] in {'ordinary_jpeg', 'selected_jpeg'}:
+                jpeg_members[photo['logical_key']].append(photo)
         for a in assets:
             if scope is not None and a['id'] not in scope:
                 continue
@@ -169,7 +182,13 @@ class Operations:
                 if len(matches) > 1:
                     warnings.append(f"RAW 配对不唯一，整项暂缓：{a['path']}")
                     continue
-                if matches:
+                if matches and len(jpeg_members[a['logical_key']]) > 1:
+                    # The RAW may still belong to a retained or unselected JPG.
+                    # Even when all copies were selected, another JPG action can
+                    # be omitted for a collision. Keep RAW/XMP until an explicit
+                    # orphan check confirms that no JPG remains.
+                    warnings.append(f"同一原片对应多张 JPG，本次仅移动选中的 JPG，保留 RAW/XMP：{a['path']}")
+                elif matches:
                     raw = matches[0]
                     if not self._compatible(a, raw):
                         warnings.append(f"RAW 相机/时间冲突或读取失败，整项暂缓：{a['path']}")
@@ -187,10 +206,10 @@ class Operations:
             if any(path.casefold() in occupied or checked(self.root,path).exists() for path in targets):
                 warnings.append(f"备份目标已存在或同名冲突，整项暂缓：{a['path']}"); continue
             occupied.update(path.casefold() for path in targets)
-            actions.append(self._snapshot(a,dst,'move','人工确认的待删 JPG'))
+            actions.append(self._snapshot(a,dst,'move','人工确认的待删 JPG',expected_digest=marked.get(a['id'],{}).get('sha256')))
             actions.extend(self._snapshot(item,target,'move','与 JPG 联动的 RAW/XMP') for item,target in zip(bundle,targets[1:]))
             if raw: included.add(raw['path'])
-        return self._save(album, "delete", actions, warnings)
+        return self._save(album, "delete", actions, warnings, include_raw=include_raw)
 
     def orphan_raws(self, album):
         assets = self.inventory(album)
@@ -382,56 +401,68 @@ class Operations:
             actions.extend(bundle);check['detail']='；'.join(a['src']+' → '+a['dst'] for a in bundle)
         return self._save(album, "fill_raw", actions, warnings)
 
-    def export_set(self, set_id):
+    def _export_members(self, set_id):
         photo_set = self.store.one("SELECT * FROM photo_sets WHERE id=?", (set_id,))
-        if not photo_set:
-            raise ValueError("图集不存在")
-        album = photo_set["album"]
-        self.inventory(album)
-        items = self.store.rows("SELECT s.*,a.path,a.present,a.role,a.protected FROM set_items s JOIN assets a ON a.id=s.asset_id WHERE set_id=? ORDER BY slot", (set_id,))
+        if not photo_set: raise ValueError("图集不存在")
+        items = self.store.rows("""SELECT a.*,s.slot FROM set_items s JOIN assets a ON a.id=s.asset_id
+                                  WHERE s.set_id=? ORDER BY slot""", (set_id,))
         if not items or items[0]["slot"] != 0 or items[0]["role"] != "finished":
             raise ValueError("图集首图必须来自成片")
-        folder = photo_set["name"]
-        if not folder or folder in {".", ".."} or any(c in folder for c in '\\/:*?"<>|') or folder.endswith((".", " ")):
+        name=photo_set['name']
+        if not name or name in {".",".."} or any(c in name for c in '\\/:*?"<>|') or name.endswith((".", " ")):
             raise ValueError("图集名称不能作为有效目录名")
-        actions, occupied = [], set()
-        for item in items:
-            a = self.store.asset(item["asset_id"])
-            if not a["present"]:
-                raise ValueError(f"照片已不在原目录：{a['path']}")
-            name = f"{item['slot']+1:02d}_{Path(a['path']).name}"
-            dst = self._target(Path(album) / "图集" / folder, name, occupied)
-            actions.append(self._snapshot(a, dst, "copy", "图集导出副本"))
-        plan = self._save(album, "export", actions, [])
-        plan["set_id"] = set_id
-        plan['set_signature'] = [[item['slot'],item['asset_id']] for item in items]
-        plan['set_name'] = folder
-        self.store.execute("UPDATE plans SET data=? WHERE id=?", (json.dumps(plan, ensure_ascii=False), plan["id"]))
-        return plan
+        for asset in items:
+            if not asset['present']: raise ValueError(f"照片已不在原目录：{asset['path']}")
+        return photo_set,items
+
+    def _export_folder(self, album, base):
+        parent=Path(album)/'图集'
+        folder=base;number=2
+        while checked(self.root,(parent/folder).as_posix()).exists():
+            folder=f'{base}{number}';number+=1
+        return parent/folder
+
+    def _export_plan(self, set_id, prepared=None):
+        photo_set,items=self._export_members(set_id)
+        album,name=photo_set['album'],photo_set['name']
+        styled=prepared is not None
+        if styled and [[a['slot'],a['id'],a['size'],a['mtime_ns']] for a in items]!=prepared['items']:
+            raise ValueError('调色期间图集或源照片发生变化，未导出')
+        folder=self._export_folder(album,name+('_调色' if styled else ''))
+        # Export is a critical content boundary: hash its members and only
+        # size-matched occupied peers, without inventorying the album.
+        from .collections import Collections
+        collection=Collections(self.store,self.root)
+        verified=collection.live_member_hashes(set_id,self.control)
+        if styled and any(verified.get(a['id'])!=prepared['source_hashes'].get(a['id']) for a in items):
+            raise ValueError('调色期间源照片内容发生变化，未导出')
+        self.digest_rows={};self.digest_writes=[]
+        actions=[]
+        for index,a in enumerate(items):
+            rendered=prepared['outputs'].get(a['id']) if styled else None
+            if styled and index and not rendered:raise ValueError('调色结果不完整，未导出')
+            filename=f"{(index if styled else a['slot'])+1:02d}_{Path(a['path']).name}"
+            if rendered:
+                cache=checked(self.render_cache_root,rendered['cache'],True)
+                if sha256(cache,self.control)!=rendered['sha256']:raise ValueError('调色缓存已改变，未导出')
+                filename=Path(filename).with_suffix('.jpg').name
+            reason='按封面 XMP 调色并动态匹配（副本）' if rendered else '封面原样复制' if styled else '图集导出副本'
+            item=self._snapshot(a,(folder/filename).as_posix(),'copy',reason,expected_digest=verified[a['id']])
+            if rendered:item.update(render_cache=rendered['cache'],render_sha256=rendered['sha256'])
+            actions.append(item)
+        details=dict(set_id=set_id,set_signature=[[a['slot'],a['id']] for a in items],
+                     set_name=name,output_folder=folder.as_posix())
+        if styled:details['style']={k:v for k,v in prepared.items() if k!='outputs'}
+        conflicts=collection.member_conflicts(set_id,verified=verified)
+        warnings=[f'第 {slot+1} 张 {message}；保留当前图集选择' for slot,message in sorted(conflicts.items())]
+        return self._save(album,'style_export' if styled else 'export',actions,warnings,**details)
+
+    def export_set(self, set_id):
+        return self._export_plan(set_id)
 
     def export_styled_set(self,set_id,prepared):
         if self.render_cache_root is None:raise ValueError('缺少调色缓存目录')
-        plan=self.export_set(set_id)
-        current=self.store.rows('SELECT s.slot,a.id,a.size,a.mtime_ns FROM set_items s JOIN assets a ON a.id=s.asset_id WHERE s.set_id=? ORDER BY s.slot',(set_id,))
-        if [[a['slot'],a['id'],a['size'],a['mtime_ns']] for a in current]!=prepared['items']:
-            raise ValueError('调色期间图集或源照片发生变化，未导出')
-        parent=Path(plan['album'])/'图集';base=plan['set_name']+'_调色';folder=base;number=2
-        while checked(self.root,(parent/folder).as_posix()).exists():folder=f'{base}{number}';number+=1
-        outputs=prepared['outputs'];actions=[]
-        for index,item in enumerate(plan['actions']):
-            rendered=outputs.get(item['asset_id'])
-            if index and not rendered:raise ValueError('调色结果不完整，未导出')
-            name=f'{index+1:02d}_'+Path(item['src']).name
-            if rendered:
-                cache=checked(self.render_cache_root,rendered['cache'],True)
-                if sha256(cache)!=rendered['sha256']:raise ValueError('调色缓存已改变，未导出')
-                name=Path(name).with_suffix('.jpg').name
-            actions.append({**item,'dst':(parent/folder/name).as_posix(),
-                **({'render_cache':rendered['cache'],'render_sha256':rendered['sha256']} if rendered else {}),
-                'reason':'按封面 XMP 调色并动态匹配（副本）' if rendered else '封面原样复制'})
-        plan.update(kind='style_export',actions=actions,style={k:v for k,v in prepared.items() if k!='outputs'},output_folder=(parent/folder).as_posix())
-        self.store.execute('UPDATE plans SET kind=?,data=? WHERE id=?',('style_export',json.dumps(plan,ensure_ascii=False),plan['id']))
-        return plan
+        return self._export_plan(set_id,prepared)
 
     def get_plan(self, plan_id):
         row = self.store.one("SELECT * FROM plans WHERE id=?", (plan_id,))
@@ -463,6 +494,52 @@ class Operations:
             db.execute("INSERT INTO plans VALUES (?,?,?,?,?,?)", (updated["id"], updated["album"], updated["kind"],
                        updated["created"], "preview", json.dumps(updated, ensure_ascii=False)))
         return updated
+
+    def _validate_raw_plan(self, plan, assets, by_id, planned_ids):
+        # Use one index for the entire preview. Verify both directions: every
+        # planned RAW still owns precisely the expected JPG/XMP, and no newly
+        # appeared RAW/XMP would change that bundle.
+        raw_keys, jpeg_keys, raw_names, sidecar_names = (defaultdict(list) for _ in range(4))
+        for index, asset in enumerate(assets):
+            if index % 128 == 0 and self.control and not self.control.checkpoint():
+                raise TaskCancelled("已取消，尚未移动文件")
+            role = asset['role']
+            if role in {'ordinary_jpeg','selected_jpeg'}:
+                jpeg_keys[asset['logical_key']].append(asset)
+            elif role in {'ordinary_raw','sidecar'}:
+                key=(Path(asset['path']).parent,asset['stem'])
+                if role=='ordinary_raw':
+                    raw_keys[asset['logical_key']].append(asset)
+                    raw_names[key].append(asset)
+                elif Path(asset['path']).suffix.lower()=='.xmp':
+                    sidecar_names[key].append(asset)
+        delete = plan['kind']=='delete'
+        def changed():
+            raise ValueError('RAW/JPG/XMP 配对或保护关系已变化，请重新生成清单')
+        for item in plan['actions']:
+            if self.control and not self.control.checkpoint():
+                raise TaskCancelled("已取消，尚未移动文件")
+            asset=by_id.get(item['asset_id'])
+            if not asset: changed()
+            role=asset['role'];key=asset['logical_key']
+            if role=='ordinary_jpeg' and delete and plan.get('include_raw', True):
+                raw=raw_keys[key]
+                if len(raw)>1: changed()
+                if raw and len(jpeg_keys[key])==1 and raw[0]['id'] not in planned_ids: changed()
+            elif role=='ordinary_raw':
+                linked=jpeg_keys[key]
+                if len(raw_keys[key])!=1 or asset['protected']: changed()
+                if delete:
+                    if (len(linked)!=1 or linked[0]['id'] not in planned_ids
+                        or linked[0]['decision']!='delete' or linked[0]['protected']
+                        or not self._compatible(linked[0],asset)): changed()
+                elif linked: changed()
+                companions=sidecar_names[(Path(asset['path']).parent,asset['stem'])]
+                if delete and any(a['protected'] for a in companions): changed()
+                if any(a['id'] not in planned_ids for a in companions if not a['protected']): changed()
+            elif role=='sidecar':
+                matches=raw_names[(Path(asset['path']).parent,asset['stem'])]
+                if len(matches)!=1 or matches[0]['id'] not in planned_ids: changed()
 
     def _validate_structure(self, plan, item, asset, selected_targets=None):
         src, dst, album = Path(item["src"]), Path(item["dst"]), plan["album"]
@@ -524,8 +601,11 @@ class Operations:
         metrics = self.execution_timings = dict(inventory_ms=0,hash_ms=0,protection_ms=0,
             protection_walks=0,protection_reuses=0,total_ms=0)
         try:
-            with ProtectionWatch(self.root/plan['album']) as watch:
-                result = self._execute(row,plan,progress,control,watch,inventory)
+            if plan['kind'] in {'export','style_export'} and all(a['action']=='copy' for a in plan['actions']):
+                result = self._execute(row,plan,progress,control,None,inventory)
+            else:
+                with ProtectionWatch(self.root/plan['album']) as watch:
+                    result = self._execute(row,plan,progress,control,watch,inventory)
         finally:
             metrics['total_ms'] = round((time.perf_counter()-started)*1000,2)
             logging.info('文件执行 %s/%s: %s',plan['album'],plan['kind'],metrics)
@@ -550,13 +630,25 @@ class Operations:
         plan_id = plan['id']
         if row["state"] != "preview":
             raise ValueError("清单已执行或已失效，不能重复执行")
-        if plan['kind'] in {'export','style_export'} and 'set_signature' in plan:
-            photo_set=self.store.one('SELECT album,name FROM photo_sets WHERE id=?',(plan['set_id'],))
-            items=self.store.rows('SELECT slot,asset_id FROM set_items WHERE set_id=? ORDER BY slot',(plan['set_id'],))
-            signature=[[item['slot'],item['asset_id']] for item in items]
-            if not photo_set or photo_set['album']!=plan['album'] or photo_set['name']!=plan['set_name'] or signature!=plan['set_signature']:
+        export=plan['kind'] in {'export','style_export'}
+        output_folder=None
+        if export:
+            if not {'set_signature','output_folder'} <= plan.keys():
+                raise ValueError('旧版图集导出清单，请重新检查；已有副本保留')
+            photo_set,items=self._export_members(plan['set_id'])
+            signature=[[a['slot'],a['id']] for a in items]
+            if photo_set['album']!=plan['album'] or photo_set['name']!=plan['set_name'] or signature!=plan['set_signature']:
                 raise ValueError('图集在检查后已改变，请在本页重新检查导出')
-        assets = self.inventory(plan["album"]) if inventory is None else inventory
+            if [a['asset_id'] for a in plan['actions']]!=[a['id'] for a in items]:
+                raise ValueError('图集导出清单成员无效')
+            folder=Path(plan['output_folder'])
+            if folder.parent!=Path(plan['album'])/'图集' or any(Path(a['dst']).parent!=folder for a in plan['actions']):
+                raise ValueError('图集导出目录无效')
+            output_folder=checked(self.root,plan['output_folder'])
+            if output_folder.exists():raise ValueError('导出目录已存在，请重新检查生成新目录')
+            assets=items
+        else:
+            assets = self.inventory(plan["album"]) if inventory is None else inventory
         moves = any(item['action']=='move' for item in plan['actions'])
         protection_stamp = self._execution_protection_stamp(plan["album"]) if moves else []
         by_id = {a["id"]: a for a in assets}
@@ -587,10 +679,23 @@ class Operations:
                 raise ValueError('精选 JPG 已变化，请重新移出精选')
             raw, sidecars, _ = self._removable_raws(jpg, assets)
             selected_targets = {a['id'] for a in [raw,*sidecars]} if raw else set()
+            if planned := {a['asset_id'] for a in plan['actions'][1:]}:
+                if planned != selected_targets:
+                    raise ValueError('精选 RAW/XMP 配对已变化，请重新检查')
         occupied = set()
+        planned_ids = {item['asset_id'] for item in plan['actions']}
+        if plan['kind'] in {'delete','orphan'}:
+            self._validate_raw_plan(plan, assets, by_id, planned_ids)
+        if plan['kind']=='fill_raw':
+            for item in plan['actions']:
+                if control and not control.checkpoint(): raise TaskCancelled("已取消，尚未移动文件")
+                a=by_id.get(item['asset_id'])
+                if a and a['role']=='selected_raw' and item['action']=='move':
+                    if any(x['id'] not in planned_ids for x in self._sidecars(a,assets)):
+                        raise ValueError('精选 RAW/XMP 配对已变化，请重新检查')
         for index,item in enumerate(plan["actions"]):
             if control and not control.checkpoint():
-                raise ValueError("已取消，尚未移动文件")
+                raise TaskCancelled("已取消，尚未移动文件")
             asset = by_id.get(item["asset_id"])
             if not asset:
                 raise ValueError("源文件已移走，请重新生成清单")
@@ -603,21 +708,25 @@ class Operations:
             if dst.exists() or item["dst"].casefold() in occupied:
                 raise ValueError(f"目标已存在，拒绝覆盖：{item['dst']}")
             occupied.add(item["dst"].casefold())
-            if plan["kind"] == "orphan" and asset["role"] == "ordinary_raw":
-                if any(a["role"] in {"ordinary_jpeg", "selected_jpeg"} and a["logical_key"] == asset["logical_key"] for a in assets):
-                    raise ValueError("RAW 已有匹配 JPG，清单失效")
         # Claim the plan atomically to prevent duplicate execution from multiple windows.
         with self.store.connect() as db:
             changed = db.execute("UPDATE plans SET state='running' WHERE id=? AND state='preview'", (plan_id,)).rowcount
             if changed != 1:
                 raise ValueError("清单正在执行")
         done, error = 0, None
+        # Reserve a new directory atomically. Never append to an older export.
+        if output_folder is not None:
+            try: output_folder.mkdir(parents=True,exist_ok=False)
+            except OSError as exc:
+                self.store.execute("UPDATE plans SET state='partial' WHERE id=?", (plan_id,))
+                return {"done":0,"total":len(plan["actions"]),"state":"partial","error":str(exc)}
         for seq, item in enumerate(plan["actions"]):
             if control and not control.checkpoint():
                 error = "已取消，已完成的项目保留在操作记录中"
                 break
             self.store.execute("INSERT INTO journal(plan_id,seq,src,dst,action,sha256,state) VALUES (?,?,?,?,?,?,?)",
                                (plan_id, seq, item["src"], item["dst"], item["action"], item.get('render_sha256',item["sha256"]), "intent"))
+            performed=False
             try:
                 src, dst = checked(self.root, item["src"], True), checked(self.root, item["dst"])
                 # Recheck immediately before the individual operation too.
@@ -637,6 +746,7 @@ class Operations:
                 else:
                     copy_source=checked(self.render_cache_root,item['render_cache'],True) if item.get('render_cache') else src
                     self._copy(copy_source, dst, item.get('render_sha256',item["sha256"]), control)
+                performed=True
                 # Advance only entries changed by this operation. Unrelated
                 # external edits still differ from the expected protection stamp.
                 if item['action']=='move':protection_stamp=[entry for entry in protection_stamp if entry[0]!=str(src)]
@@ -646,7 +756,12 @@ class Operations:
                 done += 1
             except Exception as exc:
                 error = str(exc)
-                self.store.execute("UPDATE journal SET state='failed',error=? WHERE plan_id=? AND seq=?", (error, plan_id, seq))
+                if performed:
+                    # The filesystem action succeeded. Keep the durable intent
+                    # for reconciliation; calling it failed would hide a move.
+                    error = '文件操作已发生，完成记录待核对：' + error
+                else:
+                    self.store.execute("UPDATE journal SET state='failed',error=? WHERE plan_id=? AND seq=?", (error, plan_id, seq))
                 break
             if progress:
                 progress(done, len(plan["actions"]), f"完成 {done}/{len(plan['actions'])}")
@@ -657,8 +772,19 @@ class Operations:
         elif plan['kind'] == 'remove_selected' and done:
             self.control = None
             self.inventory(plan['album'])
-        elif plan['kind'] != 'remove_selected':
-            self.inventory(plan['album'])
+        elif plan['kind'] not in {'remove_selected','export','style_export'}:
+            # Cancellation already stopped file operations. Refresh actual
+            # state with a fresh control so the partial result is not replaced
+            # by a misleading "scan cancelled" exception.
+            self.control = None
+            try:
+                self.inventory(plan['album'])
+            except (OSError, ValueError) as exc:
+                if not error:
+                    error = str(exc)
+                    state = 'partial'
+                    self.store.execute("UPDATE plans SET state=? WHERE id=?", (state, plan_id))
+                logging.warning("文件操作后的扫描未完成：%s", exc)
         return {"done": done, "total": len(plan["actions"]), "state": state, "error": error}
 
     def _protection_stamp(self, album):
@@ -683,7 +809,7 @@ class Operations:
                 import hashlib
                 copied=hashlib.sha256()
                 for block in iter(lambda:reader.read(1024*1024),b''):
-                    if control and not control.checkpoint(): raise ValueError('复制已取消，原文件保留')
+                    if control and not control.checkpoint(): raise TaskCancelled('复制已取消，原文件保留')
                     writer.write(block); copied.update(block)
                 writer.flush(); os.fsync(writer.fileno())
             if copied.hexdigest()!=expected or sha256(temporary,control) != expected:
@@ -693,6 +819,73 @@ class Operations:
         finally:
             if temporary.exists():
                 temporary.unlink()  # Only this function's uniquely named temporary file.
+
+    def reconcile_interrupted(self, album, progress=None, control=None):
+        """Reconcile only journal metadata. Never move, copy or delete photos."""
+        rows = self.store.rows("""SELECT j.* FROM journal j JOIN plans p ON p.id=j.plan_id
+            WHERE p.album=? AND j.state IN ('intent','restoring') ORDER BY j.id""", (album,))
+        repaired, manual, cancelled = 0, 0, False
+
+        def digest(relative):
+            path = checked(self.root, relative)
+            if not path.exists(): return None
+            if not path.is_file(): raise ValueError('记录路径不是文件')
+            before = path.stat()
+            value = sha256(path, control)
+            after = path.stat()
+            if (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
+                raise ValueError('文件在核对期间改变')
+            return value
+
+        for index,row in enumerate(rows):
+            if control and not control.checkpoint():
+                cancelled = True; break
+            state, note = row['state'], None
+            try:
+                source = digest(row['src'])
+                target = digest(row['dst'])
+                expected = row['sha256']
+                if state == 'restoring':
+                    if source == expected and target is None: state = 'restored'
+                    elif source is None and target == expected: state = 'done'
+                elif row['action'] == 'move':
+                    if source is None and target == expected: state = 'done'
+                    elif source == expected and target is None: state = 'failed'; note = '中断前尚未移动'
+                elif row['action'] == 'copy':
+                    # Styled exports have a different output hash from their
+                    # original. The completed destination is the evidence.
+                    if source is not None and target == expected: state = 'done'
+                    elif source is not None and target is None: state = 'failed'; note = '中断前尚未完成复制'
+            except (OSError, ValueError) as exc:
+                if control and control.cancel.is_set():
+                    cancelled=True; break
+                note = str(exc)
+            if state == row['state']:
+                manual += 1
+                note = '需人工核对：' + (note or '两端文件存在冲突、缺失或内容不同')
+            else:
+                repaired += 1
+            with self.store.connect() as db:
+                db.execute('UPDATE journal SET state=?,error=? WHERE id=? AND state=?',
+                           (state,note,row['id'],row['state']))
+                if state=='restored':
+                    db.execute("UPDATE assets SET decision='pending' WHERE path=?", (row['src'],))
+                    db.execute("DELETE FROM reviews WHERE asset_id IN (SELECT id FROM assets WHERE path=?)", (row['src'],))
+                    db.execute("DELETE FROM decision_digests WHERE asset_id IN (SELECT id FROM assets WHERE path=?)",(row['src'],))
+            if progress: progress(index+1,len(rows),'核对中断记录')
+
+        with self.store.connect() as db:
+            for row in db.execute("SELECT id,data FROM plans WHERE album=? AND state='running'", (album,)).fetchall():
+                records = db.execute('SELECT state FROM journal WHERE plan_id=?', (row['id'],)).fetchall()
+                if any(r['state'] in {'intent','restoring'} for r in records): continue
+                total = len(json.loads(row['data'])['actions'])
+                state = 'done' if len(records)==total and all(r['state'] in {'done','restored'} for r in records) else 'partial'
+                db.execute("UPDATE plans SET state=? WHERE id=? AND state='running'", (state,row['id']))
+        if repaired and not cancelled:
+            self.control = None
+            try: self.inventory(album)
+            except (OSError,ValueError) as exc: logging.warning("核对后的扫描未完成：%s",exc)
+        return {'repaired':repaired,'manual':manual,'cancelled':cancelled}
 
     def restore(self, journal_id):
         row = self.store.one("SELECT * FROM journal WHERE id=?", (journal_id,))
@@ -708,9 +901,13 @@ class Operations:
         original.parent.mkdir(parents=True, exist_ok=True)
         checked(self.root, row["src"])
         rename_no_replace(backup, original)
-        self.store.execute("UPDATE journal SET state='restored' WHERE id=?", (journal_id,))
-        self.store.execute("UPDATE assets SET decision='pending' WHERE path=?", (row["src"],))
-        self.store.execute("DELETE FROM reviews WHERE asset_id IN (SELECT id FROM assets WHERE path=?)", (row["src"],))
+        # Finish journal and review state together. If SQLite fails after the
+        # file rename, the durable 'restoring' marker remains for reconciliation.
+        with self.store.connect() as db:
+            db.execute("UPDATE journal SET state='restored' WHERE id=?", (journal_id,))
+            db.execute("UPDATE assets SET decision='pending' WHERE path=?", (row["src"],))
+            db.execute("DELETE FROM reviews WHERE asset_id IN (SELECT id FROM assets WHERE path=?)", (row["src"],))
+            db.execute("DELETE FROM decision_digests WHERE asset_id IN (SELECT id FROM assets WHERE path=?)",(row['src'],))
         plan = self.store.one("SELECT album FROM plans WHERE id=?", (row["plan_id"],))
         self.inventory(plan["album"])
         return {"restored": row["src"]}

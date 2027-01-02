@@ -14,14 +14,14 @@ MODEL_VERSION='behavior-v1'
 MIN_NEW_ACTIONS=12
 MAX_PHOTOS=2048
 MAX_PAIRS_PER_GROUP=64
-_UNSET=object()
 
 
-def model_path(runtime,database=None):
-    return runtime.home/'models'/'personal'/((database or runtime.db_path).stem+'.json')
+def model_path(runtime, database):
+    # The database filename is also the existing stable model identity after explicit relocation.
+    return runtime.home / 'models' / 'personal' / (database.stem + '.json')
 
 
-def load_model(runtime,database=None):
+def load_model(runtime, database):
     try:
         model=json.loads(model_path(runtime,database).read_text(encoding='utf-8'))
         if isinstance(model,dict) and model.get('enabled') and model.get('version')==MODEL_VERSION and model.get('feature_version')==FEATURE_VERSION:
@@ -58,9 +58,8 @@ def base_score(feature):
     return .8*feature['quality']+.2*min(1.,feature.get('metrics',{}).get('acutance',0)/1.5)
 
 
-def personal_score(runtime,feature,model=_UNSET,embedding=None):
+def personal_score(feature, model, embedding=None):
     base=feature['quality']
-    if model is _UNSET: model=load_model(runtime)
     if not model or not (head:=model.get('rank')): return base
     vector=technical_vector(feature)
     if vector is None: return base
@@ -105,13 +104,18 @@ def feedback_data(store):
         WHERE a.decision=f.decision AND a.role='ordinary_jpeg'
         AND (a.protected=0 OR (f.source='manual' AND f.decision='keep'))
         AND a.size=f.size AND a.mtime_ns=f.mtime_ns ORDER BY f.updated DESC LIMIT ?""",(MAX_PHOTOS,))
-    features={}
-    for album in {a['album'] for a in rows}: features.update(store.feature_snapshot(album,FEATURE_VERSION))
-    result={}
+    if not rows:return {}
+    ids=[a['id'] for a in rows]
+    features={};quality={};result={}
     from .quality import QUALITY_VERSION
-    quality={r['path']:json.loads(r['data']) for r in store.rows('''SELECT q.* FROM quality_cache q
-        JOIN feedback f ON f.asset_id=(SELECT id FROM assets WHERE path=q.path)
-        WHERE f.size=q.size AND f.mtime_ns=q.mtime_ns AND q.version=?''',(QUALITY_VERSION,))}
+    # Limit disk reads to the selected feedback, including historically moved
+    # assets (present=0) whose feedback still has a matching identity.
+    for start in range(0,len(ids),500):
+        part=ids[start:start+500];placeholders=','.join('?' for _ in part)
+        for table,version,target in (('features',FEATURE_VERSION,features),('quality_cache',QUALITY_VERSION,quality)):
+            query=f'''SELECT c.path,c.data FROM {table} c JOIN assets a ON a.path=c.path
+                WHERE c.size=a.size AND c.mtime_ns=a.mtime_ns AND c.version=? AND a.id IN ({placeholders})'''
+            target.update((r['path'],json.loads(r['data'])) for r in store.rows(query,(version,*part)))
     for a in rows:
         f=features.get(a['path'])
         if not f and a['path'] in quality:

@@ -10,6 +10,8 @@ from .fs import checked,sha256
 from .colour_match import load_srgb,sample_lab,moments,fit_to_reference,apply_match
 from .photoshop_renderer import render_raw
 
+from .tasks import TaskCancelled
+
 CRS='http://ns.adobe.com/camera-raw-settings/1.0/'
 RDF='http://www.w3.org/1999/02/22-rdf-syntax-ns#'
 XMP='adobe:ns:meta/'
@@ -82,16 +84,21 @@ class XmpStyle:
         reference=Path(reference);reference_digest=sha256(reference)
         read_xmp(reference)
         if not items or items[0]['role']!='finished':raise ValueError('缺少成片封面')
+        source_hashes={}
         for a in items:
+            if not control.checkpoint():raise TaskCancelled('已取消调色')
             path=checked(self.root,a['path'],True);stat=path.stat()
             if not a['present'] or a['decision']=='delete' or (stat.st_size,stat.st_mtime_ns)!=(a['size'],a['mtime_ns']):raise ValueError('图集照片发生变化，请重新检查')
+            source_hashes[a['id']]=sha256(path,control)
+            after=path.stat()
+            if (after.st_size,after.st_mtime_ns)!=(stat.st_size,stat.st_mtime_ns):raise ValueError('图集照片发生变化，请重新检查')
         cover=load_srgb(checked(self.root,items[0]['path'],True))
         reference_lab=sample_lab(cover)
         reference_moments=moments(reference_lab);cover_clip=float((reference_lab[:,:,0]>99).mean());cover.close()
         assets=self.store.assets(items[0]['album']);outputs={};warnings=[];parameters={}
         profile=ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
         for index,a in enumerate(items[1:],1):
-            if not control.checkpoint():raise ValueError('调色已取消，原图未修改')
+            if not control.checkpoint():raise TaskCancelled('调色已取消，原图未修改')
             progress(index-1,len(items)-1,f'图集调色 {index}/{len(items)-1} · {Path(a["path"]).name}')
             raws=[r for r in assets if r['logical_key']==a['logical_key'] and r['role']=='ordinary_raw']
             if not raws:raws=[r for r in assets if r['logical_key']==a['logical_key'] and r['role']=='selected_raw']
@@ -117,7 +124,7 @@ class XmpStyle:
                 if not math.isfinite(base_exposure):raise ValueError('XMP 曝光参数无效')
                 best_score=float('inf');best_render=None;exposure_delta=0.;best_delta=0.;renders=0
                 for attempt in range(3):
-                    if not control.checkpoint():raise ValueError('调色已取消')
+                    if not control.checkpoint():raise TaskCancelled('调色已取消')
                     exposure_desc.set('{'+CRS+'}Exposure2012',f'{base_exposure+exposure_delta:+.3f}')
                     exposure_tree.write(raw_copy.with_suffix('.xmp'),encoding='utf-8',xml_declaration=True)
                     progress(index-1,len(items)-1,f'应用 XMP · 第 {index}/{len(items)-1} 张 · 曝光校正 {attempt+1}/3')
@@ -156,4 +163,5 @@ class XmpStyle:
         manifest={'reference_xmp':str(reference),'xmp_sha256':reference_digest,'parameters':parameters,'warnings':warnings}
         (job/'parameters.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
         progress(len(items)-1,len(items)-1,'图集调色完成，正在检查副本导出')
-        return {'outputs':outputs,'items':[[a['slot'],a['id'],a['size'],a['mtime_ns']] for a in items],**manifest}
+        return {'outputs':outputs,'items':[[a['slot'],a['id'],a['size'],a['mtime_ns']] for a in items],
+                'source_hashes':source_hashes,**manifest}
